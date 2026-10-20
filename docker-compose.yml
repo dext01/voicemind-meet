@@ -1,0 +1,36 @@
+# VoiceMind Meet на сервере компании.
+#   ./scripts/fetch-models.sh     # один раз: модели в ./models (~3 ГБ)
+#   docker compose up -d --build
+#   открыть http://<сервер>:8700
+# Всё работает внутри сети компании: наружу ходит только бот — в ваш Jitsi.
+services:
+  whisper:
+    build: { context: ., dockerfile: docker/ggml.Dockerfile, args: { PROJECT: whisper } }
+    command: ["-m", "/models/ggml-whisper-podlodka-turbo-q4_0.bin", "-l", "ru", "-t", "${WHISPER_THREADS:-8}",
+              "-bs", "5", "--host", "0.0.0.0", "--port", "8178"]
+    volumes: ["./models:/models:ro"]
+    restart: unless-stopped
+    healthcheck: { test: ["CMD", "curl", "-sf", "http://127.0.0.1:8178/"], interval: 10s, retries: 30 }
+
+  llm:
+    build: { context: ., dockerfile: docker/ggml.Dockerfile, args: { PROJECT: llama } }
+    command: ["-m", "/models/gemma-3-4b-it-Q4_K_M.gguf", "-c", "32768", "-t", "${LLM_THREADS:-8}",
+              "--parallel", "1", "--no-webui", "--host", "0.0.0.0", "--port", "8179"]
+    volumes: ["./models:/models:ro"]
+    restart: unless-stopped
+    healthcheck: { test: ["CMD", "curl", "-sf", "http://127.0.0.1:8179/health"], interval: 10s, retries: 30 }
+
+  app:
+    build: { context: ., dockerfile: docker/app.Dockerfile }
+    environment:
+      VM_WHISPER_URL: http://whisper:8178
+      VM_LLM_URL: http://llm:8179
+      VM_BOT_NAME: ${VM_BOT_NAME:-VoiceMind · протокол}
+      VM_PASSWORD: ${VM_PASSWORD:?задайте VM_PASSWORD в .env — пароль на веб-интерфейс}
+    volumes: ["./models:/models:ro", "./data:/data"]
+    ports: ["${VM_PORT:-8700}:8700"]
+    shm_size: 1gb          # Chromium в контейнере падает с маленьким /dev/shm
+    depends_on:
+      whisper: { condition: service_healthy }
+      llm: { condition: service_healthy }
+    restart: unless-stopped

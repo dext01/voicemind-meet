@@ -1,0 +1,294 @@
+"""Протокол встречи: Gemma 3 4B через llama-server, ответ строго по JSON-схеме.
+
+Длинная встреча, которая не влезает в контекст, режется на части: по каждой
+пишется черновик протокола, затем черновики сводятся в один.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import re
+from typing import Any
+
+import httpx
+
+log = logging.getLogger("meetbot.notes")
+
+SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "topics": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "points": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["title", "points"],
+            },
+        },
+        "decisions": {"type": "array", "items": {"type": "string"}},
+        "action_items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "due": {"type": "string"},
+                },
+                "required": ["task", "owner", "due"],
+            },
+        },
+        "open_questions": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["title", "summary", "topics", "decisions", "action_items", "open_questions"],
+}
+
+RULES = """Ты — внимательный секретарь совещаний. По расшифровке встречи составь протокол на русском языке.
+
+Правила:
+- Пиши только то, что прозвучало во встрече. Ничего не додумывай и не добавляй от себя.
+- title — короткое название встречи (3–7 слов), по сути обсуждения.
+- summary — 2–4 предложения по существу: что конкретно решили и что дальше, с датами и цифрами.
+  Не пиши общих фраз вроде «обсуждались вопросы» или «были приняты решения».
+- topics — темы в порядке обсуждения. У каждой 1–4 пункта с конкретикой: цифры, сроки, доводы, кто что предложил.
+- decisions — все договорённости: что выбрали, утвердили, отложили или отменили («давайте так», «решение такое», «договорились»).
+  Каждое — короткое утверждение, например «Релиз переносим на 3 марта», «Отчёт сдаём в PDF».
+- action_items — только задачи, которые кто-то взял на себя («сделаю», «подготовлю») или которые кому-то поручили.
+  Нерешённый вопрос — это не задача: он идёт в open_questions. Если человек сказал, что занят
+  или не может, — это не его задача.
+  task начинается с глагола в неопределённой форме: «Подготовить инструкцию для пользователей».
+  owner — имя ответственного точно как в списке участников; если не ясно — пустая строка.
+  due — срок в 1–3 словах, как его назвали («до пятницы», «завтра», «26 октября»); если срока нет — пустая строка.
+- open_questions — что осталось нерешённым или отложено.
+- Если какого-то раздела во встрече не было, оставь пустой список.
+- Расшифровка автоматическая: в словах бывают ошибки распознавания. Исправляй очевидные по смыслу, имена пиши как в списке участников."""
+
+MERGE_RULES = """Ты — секретарь совещаний. Ниже черновики протокола по частям одной встречи, по порядку.
+Сведи их в один протокол той же структуры: объедини повторы, сохрани все решения и задачи,
+summary напиши заново для всей встречи. Ничего не добавляй от себя."""
+
+
+def _mmss(sec: float) -> str:
+    sec = max(0, int(sec))
+    h, m, s = sec // 3600, sec // 60 % 60, sec % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def transcript_lines(segments: list[dict], names: dict[str, str]) -> list[str]:
+    """Подряд идущие реплики одного человека склеиваем: модели так проще."""
+    out: list[str] = []
+    last_pid, buf, t = None, [], 0.0
+    for seg in sorted(segments, key=lambda s: s["start"]):
+        if seg["speaker_id"] != last_pid or seg["start"] - t > 20:
+            if buf:
+                out.append(f"[{_mmss(buf[0]['start'])}] {names.get(last_pid, '?')}: " +
+                           " ".join(x["text"] for x in buf))
+            buf, last_pid = [], seg["speaker_id"]
+        buf.append(seg)
+        t = seg["end"]
+    if buf:
+        out.append(f"[{_mmss(buf[0]['start'])}] {names.get(last_pid, '?')}: " +
+                   " ".join(x["text"] for x in buf))
+    return out
+
+
+class NotesWriter:
+    def __init__(self, base_url: str, ctx_tokens: int):
+        self.base_url = base_url.rstrip("/")
+        self.ctx_tokens = ctx_tokens
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=5.0))
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def health(self) -> bool:
+        try:
+            r = await self._client.get(self.base_url + "/health", timeout=3.0)
+            return r.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    async def _tokens(self, text: str) -> int:
+        try:
+            r = await self._client.post(self.base_url + "/tokenize", json={"content": text})
+            r.raise_for_status()
+            return len(r.json()["tokens"])
+        except Exception:
+            return len(text) // 3
+
+    async def _ask(self, system: str, user: str, max_tokens: int = 2500) -> dict:
+        body = {
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "repeat_penalty": 1.05,
+            "max_tokens": max_tokens,
+            "cache_prompt": True,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "protocol", "schema": SCHEMA}},
+        }
+        # Обычно ответ за 15–60 с. Изредка llama-server зависает на восстановлении кэша
+        # промпта (скользящее окно Gemma 3) — тогда повторяем без кэша, а не ждём вечно.
+        timeout = 180.0 + len(user) / 400
+        for attempt in range(2):
+            try:
+                r = await self._client.post(self.base_url + "/v1/chat/completions", json=body, timeout=timeout)
+                r.raise_for_status()
+                return json.loads(r.json()["choices"][0]["message"]["content"])
+            except (httpx.HTTPError, json.JSONDecodeError, KeyError) as e:
+                if attempt == 1:
+                    raise
+                log.warning("протокол: повтор без кэша промпта (%s)", type(e).__name__)
+                body["cache_prompt"] = False
+        raise RuntimeError("unreachable")
+
+    async def write(self, *, title: str, date: dt.datetime, participants: list[str],
+                    lines: list[str], chat: list[str]) -> dict:
+        head = (f"Встреча: {title or 'без названия'}\n"
+                f"Дата: {_ru_date(date)}\n"
+                f"Участники: {', '.join(participants) or 'неизвестно'}\n")
+        chat_block = ("\nСообщения в чате встречи:\n" + "\n".join(chat) + "\n") if chat else ""
+        budget = self.ctx_tokens - 3500 - await self._tokens(RULES + head + chat_block)
+
+        chunks: list[list[str]] = [[]]
+        size = 0
+        for line in lines:
+            n = await self._tokens(line) if len(line) > 400 else len(line) // 3 + 1
+            if chunks[-1] and size + n > min(budget, 14000):
+                chunks.append([])
+                size = 0
+            chunks[-1].append(line)
+            size += n
+
+        if len(chunks) == 1:
+            notes = await self._ask(RULES, head + chat_block + "\nРасшифровка:\n" + "\n".join(chunks[0]))
+        else:
+            drafts = []
+            for i, ch in enumerate(chunks, 1):
+                log.info("протокол: часть %d из %d", i, len(chunks))
+                d = await self._ask(RULES, head + f"\nЧасть {i} из {len(chunks)}.\nРасшифровка:\n" + "\n".join(ch))
+                drafts.append(json.dumps(d, ensure_ascii=False))
+            notes = await self._ask(MERGE_RULES, head + chat_block + "\n\n".join(
+                f"Черновик части {i}:\n{d}" for i, d in enumerate(drafts, 1)))
+        return polish(notes, participants, date)
+
+
+# --- доводка ответа модели ------------------------------------------------------
+
+_WEEKDAYS = {
+    0: r"понедельник\w*", 1: r"вторник\w*", 2: r"сред[уыае]", 3: r"четверг\w*",
+    4: r"пятниц\w*", 5: r"суббот\w*", 6: r"воскресень\w*",
+}
+_MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+           "сентября", "октября", "ноября", "декабря"]
+_WD_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+
+
+def _ru_date(d: dt.date) -> str:
+    wd = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"][d.weekday()]
+    return f"{wd}, {d.day} {_MONTHS[d.month - 1]} {d.year}"
+
+
+def resolve_due(due: str, today: dt.date) -> str:
+    """«до пятницы» → «до пятницы (23 окт)»: день недели модель считает плохо, считаем сами."""
+    low = due.lower()
+    if not low or re.search(r"\d", low):
+        return due
+    target = None
+    if re.search(r"послезавтра", low):
+        target = today + dt.timedelta(days=2)
+    elif re.search(r"завтра", low):
+        target = today + dt.timedelta(days=1)
+    elif re.search(r"сегодня", low):
+        target = today
+    else:
+        for wd, pat in _WEEKDAYS.items():
+            if re.search(pat, low):
+                # «в следующий понедельник» по-русски обычно ближайший понедельник,
+                # поэтому «следующий» отдельно не сдвигаем.
+                delta = (wd - today.weekday()) % 7 or 7
+                target = today + dt.timedelta(days=delta)
+                break
+    if target is None:
+        return due
+    return f"{due} ({_WD_SHORT[target.weekday()]}, {target.day} {_MONTHS[target.month - 1][:3]})"
+
+
+_PLACEHOLDER = re.compile(
+    r"^\W*(не\s+(указан|определен|определён|назначен|ясно|известно)\w*|неизвестн\w*|нет|отсутству\w*|"
+    r"n/?a|none|tbd|любой|кто-?то|все|-|—)?\W*$", re.IGNORECASE)
+
+
+def _blank(value: str) -> str:
+    """Модель иногда пишет «Не определен» вместо пустой строки."""
+    v = re.sub(r"\s+", " ", str(value or "")).strip()
+    return "" if _PLACEHOLDER.match(v) else v
+
+
+def _words(text: str) -> set[str]:
+    return {w[:5] for w in re.findall(r"\w+", text.lower()) if len(w) > 3}
+
+
+def _match_owner(owner: str, participants: list[str]) -> str:
+    o = _blank(owner).lower()
+    if not o:
+        return ""
+    for p in participants:
+        if p.lower() == o:
+            return p
+    for p in participants:
+        pl = p.lower()
+        first = pl.split()[0] if pl.split() else pl
+        if first and (o.startswith(first[:4]) or first.startswith(o[:4])):
+            return p
+    return owner.strip()
+
+
+def _clean_list(items: list) -> list[str]:
+    seen, out = set(), []
+    for x in items or []:
+        s = re.sub(r"\s+", " ", str(x)).strip().rstrip(";")
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s[0].upper() + s[1:])
+    return out
+
+
+def polish(notes: dict, participants: list[str], date: dt.datetime) -> dict:
+    today = date.date() if isinstance(date, dt.datetime) else date
+    questions = _clean_list(notes.get("open_questions"))
+    tasks = []
+    for a in notes.get("action_items") or []:
+        task = re.sub(r"\s+", " ", str(a.get("task", ""))).strip()
+        if not task:
+            continue
+        owner = _match_owner(str(a.get("owner", "")), participants)
+        due = _blank(a.get("due", ""))
+        # Задача, которая повторяет открытый вопрос того же протокола, противоречит ему:
+        # модель сама сочла дело нерешённым, поэтому оставляем вопрос. Gemma 4B любит
+        # записывать «кто будет отвечать пользователям?» ещё и задачей на случайного человека.
+        tw = _words(task)
+        if any(tw and len(tw & _words(q)) >= max(2, (len(tw) * 3 + 4) // 5) for q in questions):
+            continue
+        tasks.append({"task": task[0].upper() + task[1:], "owner": owner, "due": resolve_due(due, today)})
+    topics = []
+    for t in notes.get("topics") or []:
+        title = str(t.get("title", "")).strip()
+        points = _clean_list(t.get("points"))
+        if title or points:
+            topics.append({"title": title, "points": points})
+    return {
+        "title": re.sub(r"^(встреча|совещание|протокол)\s*:\s*", "",
+                        str(notes.get("title", "")).strip().strip('«»"'), flags=re.IGNORECASE),
+        "summary": str(notes.get("summary", "")).strip(),
+        "topics": topics,
+        "decisions": _clean_list(notes.get("decisions")),
+        "action_items": tasks,
+        "open_questions": questions,
+    }
