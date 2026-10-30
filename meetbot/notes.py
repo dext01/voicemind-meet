@@ -41,8 +41,10 @@ SCHEMA: dict[str, Any] = {
                     "task": {"type": "string"},
                     "owner": {"type": "string"},
                     "due": {"type": "string"},
+                    "quote": {"type": "string"},
+                    "source_segment_ids": {"type": "array", "items": {"type": "integer"}},
                 },
-                "required": ["task", "owner", "due"],
+                "required": ["task", "owner", "due", "quote", "source_segment_ids"],
             },
         },
         "open_questions": {"type": "array", "items": {"type": "string"}},
@@ -66,7 +68,14 @@ RULES = """Ты — внимательный секретарь совещани
   task начинается с глагола в неопределённой форме: «Подготовить инструкцию для пользователей».
   owner — имя ответственного точно как в списке участников; если не ясно — пустая строка.
   due — срок в 1–3 словах, как его назвали («до пятницы», «завтра», «26 октября»); если срока нет — пустая строка.
+  quote — дословная цитата, где задачу поручили или приняли, а не просто обсуждали.
+  source_segment_ids — номера [#N] реплик с этой цитатой. Если номеров нет — пустой список.
 - open_questions — что осталось нерешённым или отложено.
+- Не вычисляй календарные даты из дней недели. «В понедельник» оставляй «в понедельник» во всех разделах; точную дату пиши только если её произнесли.
+- Обещание «подготовлю» означает будущую работу: пиши «подготовит», а не «подготовил».
+- Не пропускай прямые вопросы, на которые никто не ответил, особенно в конце встречи.
+- В quote копируй только слова реплики, без имени говорящего, времени и метки [#N].
+- В topics пиши содержание темы, не вставляй служебные метки Quote/Цитата.
 - Если какого-то раздела во встрече не было, оставь пустой список.
 - Расшифровка автоматическая: в словах бывают ошибки распознавания. Исправляй очевидные по смыслу, имена пиши как в списке участников."""
 
@@ -103,6 +112,8 @@ class NotesWriter:
     def __init__(self, base_url: str, ctx_tokens: int):
         self.base_url = base_url.rstrip("/")
         self.ctx_tokens = ctx_tokens
+        import asyncio
+        self._generation_lock = asyncio.Semaphore(1)
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=5.0))
 
     async def close(self) -> None:
@@ -126,7 +137,7 @@ class NotesWriter:
     async def _ask(self, system: str, user: str, max_tokens: int = 2500) -> dict:
         body = {
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "temperature": 0.2,
+            "temperature": 0.1,
             "top_p": 0.9,
             "repeat_penalty": 1.05,
             "max_tokens": max_tokens,
@@ -181,10 +192,13 @@ class NotesWriter:
             groups.append(current)
         return groups or [[]]
 
-    async def write(self, *, title: str, date: dt.datetime, participants: list[str],
+    async def write(self, **kwargs) -> dict:
+        async with self._generation_lock:
+            return await self._write(**kwargs)
+
+    async def _write(self, *, title: str, date: dt.datetime, participants: list[str],
                     lines: list[str], chat: list[str]) -> dict:
         head = (f"Встреча: {title or 'без названия'}\n"
-                f"Дата: {_ru_date(date)}\n"
                 f"Участники: {', '.join(participants) or 'неизвестно'}\n")
         output = min(1800, max(256, self.ctx_tokens // 5))
         # Reserve response tokens plus chat-template overhead. Chat is chunked with speech.
@@ -194,7 +208,14 @@ class NotesWriter:
         drafts = [await self._ask(RULES, prefix + "\n".join(ch), output) for ch in chunks]
         for level in range(12):
             if len(drafts) == 1:
-                return polish(drafts[0], participants, date)
+                final = drafts[0]
+                # A second grounded pass catches tense changes and lost questions.
+                # Only run when the full evidence AND draft fit the measured context.
+                review_rules = RULES + "\nПроверь черновик по исходной расшифровке. Исправь домыслы, потерянные вопросы и превращение обещаний в выполненную работу. Верни исправленный протокол."
+                review_input = prefix + "\n".join(lines + ["Чат: " + c for c in chat]) + "\nЧерновик:\n" + json.dumps(final, ensure_ascii=False)
+                if await self._tokens(review_rules + review_input) <= limit:
+                    final = await self._ask(review_rules, review_input, output)
+                return polish(final, participants, date)
             groups = await self._groups(MERGE_RULES, head,
                 [json.dumps(d, ensure_ascii=False) for d in drafts], limit)
             merged = [await self._ask(MERGE_RULES, head + "\n".join(g), output) for g in groups]
@@ -237,7 +258,10 @@ def resolve_due(due: str, today: dt.date) -> str:
             if re.search(pat, low):
                 # «в следующий понедельник» по-русски обычно ближайший понедельник,
                 # поэтому «следующий» отдельно не сдвигаем.
-                delta = (wd - today.weekday()) % 7 or 7
+                delta = (wd - today.weekday()) % 7
+                if delta == 0 and "следующ" not in low:
+                    return due + " (дату уточнить)"
+                delta = delta or 7
                 target = today + dt.timedelta(days=delta)
                 break
     if target is None:
@@ -301,11 +325,13 @@ def polish(notes: dict, participants: list[str], date: dt.datetime) -> dict:
         tw = _words(task)
         if any(tw and len(tw & _words(q)) >= max(2, (len(tw) * 3 + 4) // 5) for q in questions):
             continue
-        tasks.append({"task": task[0].upper() + task[1:], "owner": owner, "due": resolve_due(due, today)})
+        tasks.append({"task": task[0].upper() + task[1:], "owner": owner, "due": resolve_due(due, today),
+                      **({"quote": str(a.get("quote", "")), "source_segment_ids": a.get("source_segment_ids", [])}
+                         if "quote" in a else {})})
     topics = []
     for t in notes.get("topics") or []:
         title = str(t.get("title", "")).strip()
-        points = _clean_list(t.get("points"))
+        points = [v for v in _clean_list(t.get("points")) if not re.match(r"^(quote|цитата)\s*:", v, re.I)]
         if title or points:
             topics.append({"title": title, "points": points})
     return {

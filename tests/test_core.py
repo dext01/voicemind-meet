@@ -18,7 +18,7 @@ TUESDAY = dt.date(2026, 10, 20)
 @pytest.mark.parametrize("said, expected", [
     ("до пятницы", "до пятницы (пт, 23 окт)"),
     ("в среду", "в среду (ср, 21 окт)"),
-    ("до вторника", "до вторника (вт, 27 окт)"),          # тот же день недели — следующая неделя
+    ("до вторника", "до вторника (дату уточнить)"),    # тот же день неоднозначен
     ("в следующий понедельник", "в следующий понедельник (пн, 26 окт)"),
     ("завтра", "завтра (ср, 21 окт)"),
     ("послезавтра", "послезавтра (чт, 22 окт)"),
@@ -99,6 +99,8 @@ def speech(tmp_path_factory):
     except (FileNotFoundError, subprocess.CalledProcessError):
         pytest.skip("нет say")
     with wave.open(str(out)) as w:
+        if w.getnframes() == 0:
+            pytest.skip("системный TTS недоступен в этом окружении")
         pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768
     return np.concatenate([np.zeros(SR // 2, np.float32), pcm, np.zeros(SR, np.float32)])
 

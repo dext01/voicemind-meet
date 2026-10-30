@@ -33,6 +33,7 @@
         <summary>Название и термины <span class="muted">— распознавание будет писать их правильно</span></summary>
         <div class="extra-grid">
           <label>Название встречи<input name="title" type="text" maxlength="120" placeholder="Планёрка по пилоту"></label>
+          <label>Пароль комнаты (если нужен)<input name="password" type="password" maxlength="200" autocomplete="new-password"></label>
           <label>Имена, названия, термины<input name="glossary" type="text" maxlength="400" placeholder="СибСенсор, YouGile, Gemma"></label>
         </div>
       </details>
@@ -40,7 +41,7 @@
     </form>
   </section>
   <section class="list">
-    <div class="list-head"><h2>Встречи</h2></div>
+    <div class="list-head"><h2>Встречи</h2><label>Поиск<input id="meeting-search" type="search" placeholder="Название, участник, текст"></label></div>
     <div id="meetings" class="meetings"></div>
   </section>
 </template>
@@ -64,6 +65,7 @@
       </nav>
       <div class="tab-body" id="tab-notes" role="tabpanel"></div>
       <div class="tab-body" id="tab-transcript" role="tabpanel">
+        <div class="audio-player"><span id="audio-label">Нажмите время у реплики, чтобы прослушать</span><audio id="audio-player" controls preload="none"></audio></div>
         <div class="transcript" id="transcript"></div>
         <button class="jump" id="jump" hidden>Новые реплики ↓</button>
       </div>

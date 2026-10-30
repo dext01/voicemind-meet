@@ -5,11 +5,17 @@
 // стоят на одной шкале. События (вход, выход, имя, чат) — через window.vmEvent.
 (() => {
   if (window.__vm) return;
-  const vm = (window.__vm = { started: false, nodes: new Map(), ctx: null });
+  const vm = (window.__vm = { started: false, nodes: new Map(), ctx: null, pending: new Set() });
 
   const WORKLET = `
     class VmCapture extends AudioWorkletProcessor {
-      constructor() { super(); this.buf = new Float32Array(1600); this.n = 0; this.start = -1; }
+      constructor() {
+        super(); this.buf = new Float32Array(1600); this.n = 0; this.start = -1;
+        this.port.onmessage = () => {
+          if (this.n) { this.port.postMessage({frame:this.start, pcm:this.buf.slice(0,this.n)}); this.n=0; }
+          this.port.postMessage({flushed:true});
+        };
+      }
       process(inputs) {
         const ch = inputs[0] && inputs[0][0];
         if (!ch) return true;
@@ -65,16 +71,21 @@
     el.play().catch(() => {});
     const src = vm.ctx.createMediaStreamSource(stream);
     const node = new AudioWorkletNode(vm.ctx, 'vm-capture');
+    const entry = { src, node, el, track, flushed: null };
     node.port.onmessage = (m) => {
+      if (m.data.flushed) { if (entry.flushed) entry.flushed(); return; }
       // С ssrc-rewriting один и тот же трек со временем может перейти к другому
       // участнику, поэтому владельца спрашиваем на каждом куске.
       const pid = track.getParticipantId();
       if (!pid) return;
-      try { window.vmAudio(pid, m.data.frame, toB64(m.data.pcm)); } catch (e) {}
+      try {
+        const pending = Promise.resolve(window.vmAudio(pid, m.data.frame, toB64(m.data.pcm))).catch(() => {});
+        vm.pending.add(pending); pending.finally(() => vm.pending.delete(pending));
+      } catch (e) {}
     };
     src.connect(node);
     node.connect(vm.sink);
-    vm.nodes.set(key, { src, node, el, track });
+    vm.nodes.set(key, entry);
     emit({ type: 'track', action: 'added', id: track.getParticipantId(), name: nameOf(track.getParticipantId()) });
   }
 
@@ -99,7 +110,7 @@
     if (!r) throw new Error('conference not ready');
     vm.ctx = new AudioContext({ sampleRate: 16000 });
     const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
-    await vm.ctx.audioWorklet.addModule(url);
+    try { await vm.ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
     vm.sink = vm.ctx.createGain();
     vm.sink.gain.value = 0;
     vm.sink.connect(vm.ctx.destination);
@@ -138,8 +149,20 @@
   };
 
   vm.leave = async () => {
+    const flushes = [];
+    for (const n of vm.nodes.values()) {
+      try { n.src.disconnect(); } catch (e) {}
+      flushes.push(new Promise(resolve => { n.flushed=resolve; n.node.port.postMessage('flush'); }));
+    }
+    await Promise.race([Promise.all(flushes), new Promise(resolve => setTimeout(resolve, 500))]);
+    await Promise.race([Promise.all([...vm.pending]), new Promise(resolve => setTimeout(resolve, 1000))]);
     try { await APP.conference.hangup(false); } catch (e) {}
     try { const r = room(); if (r) await r.leave(); } catch (e) {}
+    for (const n of vm.nodes.values()) {
+      try { n.node.disconnect(); n.el.srcObject=null; } catch (e) {}
+    }
+    vm.nodes.clear();
+    try { if (vm.ctx) await vm.ctx.close(); } catch (e) {}
   };
 
   vm.say = (text) => { try { room().sendTextMessage(text); return true; } catch (e) { return false; } };

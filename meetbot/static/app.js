@@ -21,7 +21,7 @@ const minutes = (s) => {
 };
 const dateStr = (ts) => new Date(ts * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 const plural = (n, a, b, c) => { const m10 = n % 10, m100 = n % 100; return m10 === 1 && m100 !== 11 ? a : m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? b : c; };
-const STATUS = { joining: 'Подключается', live: 'Идёт запись', processing: 'Пишу протокол', done: 'Готово', error: 'Ошибка' };
+const STATUS = { joining: 'Подключается', live: 'Идёт запись', processing: 'Пишу протокол', done: 'Готово', error: 'Ошибка', reconnecting: 'Переподключается', interrupted: 'Прервано' };
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
@@ -79,10 +79,12 @@ class HomeView {
     const form = $('#join-form');
     try { const last = localStorage.getItem('vm-last-host'); if (last) $('#url').placeholder = last + '/planerka'; } catch (e) {}
     form.addEventListener('submit', (e) => this.submit(e));
+    this.query = '';
+    $('#meeting-search').addEventListener('input', (e) => { this.query = e.target.value; clearTimeout(this.searchTimer); this.searchTimer = setTimeout(() => this.load(), 200); });
     this.load();
     this.timer = setInterval(() => this.load(), 5000);
   }
-  destroy() { clearInterval(this.timer); }
+  destroy() { clearInterval(this.timer); clearTimeout(this.searchTimer); }
   async submit(e) {
     e.preventDefault();
     const f = e.target, err = $('#join-error'), btn = f.querySelector('button[type=submit]');
@@ -90,7 +92,7 @@ class HomeView {
     btn.disabled = true;
     try {
       const m = await api('/api/meetings', { method: 'POST', body: JSON.stringify({
-        url: f.url.value, title: f.title.value, glossary: f.glossary.value }) });
+        url: f.url.value, title: f.title.value, glossary: f.glossary.value, password: f.password.value }) });
       try { localStorage.setItem('vm-last-host', new URL(m.url).origin); } catch (e) {}
       go('/m/' + m.id);
     } catch (ex) {
@@ -100,7 +102,7 @@ class HomeView {
   }
   async load() {
     let list;
-    try { list = await api('/api/meetings'); } catch (e) { return; }
+    try { list = await api('/api/meetings?q=' + encodeURIComponent(this.query || '')); } catch (e) { return; }
     const box = $('#meetings');
     if (!box) return;
     if (!list.length) {
@@ -144,6 +146,8 @@ class MeetingView {
     this.closed = true;
     clearInterval(this.clock);
     if (this.ws) this.ws.close();
+    this.editor?.close();
+    const audio = $('#audio-player'); if (audio) audio.pause();
   }
 
   connect() {
@@ -170,8 +174,8 @@ class MeetingView {
       case 'status':
         m.status = ev.status; m.error = ev.error;
         if (ev.status === 'live' && !m.started_at) m.started_at = Date.now() / 1000;
-        if (ev.status !== 'live') { m.ended_at = m.ended_at || Date.now() / 1000; this.partials.clear(); }
-        if (ev.status === 'live') this.resync();
+        if (['done','error','interrupted','processing'].includes(ev.status)) { m.ended_at = m.ended_at || Date.now() / 1000; this.partials.clear(); }
+        if (['live','done','error','interrupted'].includes(ev.status)) this.resync();
         this.renderHead(); this.renderPeople(); this.renderTranscript(); this.renderNotes();
         return;
       case 'participant': {
@@ -204,6 +208,17 @@ class MeetingView {
       case 'failure':
         m.failures = [...(m.failures || []), ev.failure]; m.incomplete = true;
         m.pending = ev.pending; this.renderHead(); return;
+      case 'joining_phase':
+        m.join_phase = ev.phase; this.renderHead(); return;
+      case 'segment_update': {
+        const i = m.transcript.findIndex(s => s.id === ev.segment.id);
+        if (i >= 0) m.transcript[i] = ev.segment;
+        this.renderTranscript(); this.resync(); return;
+      }
+      case 'title': m.title = ev.title; this.renderHead(); return;
+      case 'task_done':
+        if (m.notes?.action_items[ev.index]) m.notes.action_items[ev.index].done = ev.done;
+        m.notes_version = ev.notes_version; this.renderNotes(); return;
       case 'chat':
         m.chat.push(ev.message); this.renderChat(); return;
       case 'notes_status':
@@ -211,7 +226,7 @@ class MeetingView {
         this.renderNotes(); this.renderHead();
         return;
       case 'notes':
-        m.notes = ev.notes; m.notes_status = 'ready'; m.title = ev.title || m.title; m.notes_at = Date.now() / 1000;
+        m.notes = ev.notes; m.notes_status = 'ready'; m.title = ev.title || m.title; m.notes_at = Date.now() / 1000; m.notes_version = ev.notes_version || m.notes_version;
         this.renderHead(); this.renderNotes();
         if (this.tab !== 'notes' && m.status !== 'live') this.setTab('notes');
         return;
@@ -258,13 +273,19 @@ class MeetingView {
     document.title = m.title + ' — VoiceMind Meet';
     this.renderMeta();
     const acts = [];
-    if (m.status === 'live' || m.status === 'joining') acts.push(`<button class="btn danger" id="a-stop">${icon('stop')}Завершить и сделать протокол</button>`);
+    if (['live', 'joining', 'reconnecting'].includes(m.status)) acts.push(`<button class="btn danger" id="a-stop">${icon('stop')}Завершить и сделать протокол</button>`);
     if (m.transcript.length && m.status !== 'processing' && m.status !== 'joining') {
       acts.push(`<button class="btn" id="a-notes" ${m.notes_status === 'working' ? 'disabled' : ''}>${icon('spark')}${m.notes ? 'Обновить протокол' : 'Сделать протокол'}</button>`);
     }
     if (m.transcript.length) acts.push(`<div class="menu"><button class="btn primary" id="a-export">${icon('down')}Скачать</button></div>`);
-    if (m.status === 'done' || m.status === 'error') acts.push(`<button class="btn ghost" id="a-del" title="Удалить встречу">${icon('trash')}</button>`);
+    if (['done', 'error', 'interrupted'].includes(m.status) && (m.failures?.length || m.status === 'interrupted')) acts.push('<button class="btn" id="a-retry">Дораспознать сохранённый звук</button>');
+    if (['done', 'error', 'interrupted'].includes(m.status)) acts.push(`<button class="btn ghost" id="a-del" title="Удалить встречу">${icon('trash')}</button>`);
     $('#mt-actions').innerHTML = acts.join('');
+    $('#a-retry')?.addEventListener('click', async e => {
+      e.currentTarget.disabled = true;
+      try { await api(`/api/meetings/${this.id}/retry-asr`, { method: 'POST' }); await this.resync(); }
+      catch (ex) { toast(ex.message); e.currentTarget.disabled = false; }
+    });
     $('#a-stop')?.addEventListener('click', async (e) => {
       e.currentTarget.disabled = true;
       try { await api(`/api/meetings/${this.id}/stop`, { method: 'POST' }); } catch (ex) { toast(ex.message); }
@@ -279,11 +300,13 @@ class MeetingView {
     });
 
     const banner = $('#mt-banner');
-    if (m.status === 'joining') banner.innerHTML = `<div class="banner info"><span class="spinner"></span>Бот подключается к встрече… Обычно это 5–10 секунд.</div>`;
+    if (m.status === 'joining') banner.innerHTML = `<div class="banner info"><span class="spinner"></span>${esc(({lobby:'Бот ждёт в лобби. Впустите «VoiceMind · протокол» в комнате.', password:'Ожидаю пароль комнаты…', moderator:'Сервер ждёт модератора. Войдите в комнату первым.'})[m.join_phase] || 'Бот подключается к встрече…')}</div>`;
+    else if (m.status === 'reconnecting') banner.innerHTML = '<div class="banner info">Восстанавливаю соединение. Пропуск звука будет отмечен в протоколе.</div>';
+    else if (m.status === 'interrupted') banner.innerHTML = `<div class="banner error">${esc(m.error || 'Запись была прервана. Сохранённые реплики можно восстановить.')}</div>`;
     else if (m.status === 'error') banner.innerHTML = `<div class="banner error">⚠ ${esc(m.error || 'Что-то пошло не так')}</div>`;
     else if (m.status === 'processing') banner.innerHTML = `<div class="banner info"><span class="spinner"></span>Встреча завершена. Дораспознаю последние реплики и пишу протокол…</div>`;
     else banner.innerHTML = '';
-    if (m.incomplete) banner.innerHTML += `<div class="banner error">⚠ Расшифровка неполная: не обработано реплик — ${(m.failures || []).length}. Аудио сохранено; протокол может пропускать детали.</div>`;
+    if (m.incomplete) banner.innerHTML += `<div class="banner error">⚠ Расшифровка неполная: не обработано реплик — ${(m.failures || []).length}, разрывов записи — ${(m.incidents || []).length}. Аудио сохранено; протокол может пропускать детали.</div>`;
   }
 
   exportMenu(host) {
@@ -362,11 +385,59 @@ class MeetingView {
       const p = byId[g.id] || { name: 'Участник', color: 0 };
       return `<div class="turn" style="--c:${color(p.color)}">${avatar(p)}<div>
         <div class="turn-head"><b>${esc(p.name)}</b><time>${mmss(g.start)}</time></div>
-        ${g.items.map((it) => `<p class="${it.partial ? 'partial' : ''}">${esc(it.text)}</p>`).join('')}
+        ${g.items.map((it) => `<div class="utterance ${it.partial ? 'partial' : ''}">${!it.partial ? `<button class="time-link" data-play="${it.id}" title="Прослушать реплику">${mmss(it.start)}</button>` : ''}<p>${esc(it.text)}</p>${!it.partial ? `<button class="edit-segment" data-edit="${it.id}" aria-label="Исправить реплику">Изменить</button>` : ''}</div>`).join('')}
       </div></div>`;
     }).join('');
+    for (const button of tr.querySelectorAll('[data-play]')) button.onclick = () => this.playSegment(Number(button.dataset.play));
+    for (const button of tr.querySelectorAll('[data-edit]')) button.onclick = () => this.editSegment(Number(button.dataset.edit));
     if (this.stick) tr.scrollTop = tr.scrollHeight;
     else if (m.status === 'live') $('#jump').hidden = false;
+  }
+
+  async playSegment(id) {
+    const seg = this.m.transcript.find(s => s.id === id); if (!seg) return;
+    const player = $('#audio-player');
+    const url = `/api/meetings/${this.id}/audio/${encodeURIComponent(seg.speaker_id)}`;
+    $('#audio-label').textContent = `${seg.speaker} · ${mmss(seg.start)}`;
+    try {
+      if (player.getAttribute('src') !== url) {
+        player.src = url;
+        await new Promise((resolve, reject) => { player.onloadedmetadata = resolve; player.onerror = reject; player.load(); });
+      }
+      player.currentTime = seg.start; await player.play();
+    } catch (e) { toast('Не удалось воспроизвести запись. Возможно, срок хранения аудио истёк.'); }
+  }
+
+  editSegment(id) {
+    const seg = this.m.transcript.find(s => s.id === id); if (!seg) return;
+    this.editor = editDialog('Исправить реплику', `<label>${esc(seg.speaker)} · ${mmss(seg.start)}<textarea name="text" rows="5" maxlength="4000" required>${esc(seg.text)}</textarea></label>`, async form => {
+      await api(`/api/meetings/${this.id}/segments/${id}`, {method:'PUT',body:JSON.stringify({text:form.elements.text.value})});
+      await this.resync();
+    });
+  }
+
+  editNotes() {
+    const n = this.m.notes, version = this.m.notes_version;
+    const text = (name, label, value) => `<label>${label}<textarea name="${name}" rows="4">${esc(value)}</textarea></label>`;
+    const taskRow = a => `<div class="task-editor" data-index="${n.action_items.indexOf(a)}"><label>Задача<textarea name="task" maxlength="600" rows="2">${esc(a.task || '')}</textarea></label><label>Ответственный<input name="owner" value="${esc(a.owner || '')}" maxlength="80"></label><label>Срок<input name="due" value="${esc(a.due || '')}" maxlength="80"></label><button type="button" class="btn" data-remove>Удалить</button></div>`;
+    const body = text('summary','Кратко',n.summary) + text('decisions','Решения — по одному в строке',n.decisions.join('\n')) +
+      `<fieldset><legend>Задачи</legend><div id="task-rows">${n.action_items.map(taskRow).join('')}</div><button type="button" id="add-task" class="btn">Добавить задачу</button></fieldset>` +
+      n.topics.map((t,i)=>text('topic'+i, t.title, t.points.join('\n'))).join('') + text('questions','Открытые вопросы — по одному в строке',n.open_questions.join('\n'));
+    const lines = s => s.split('\n').map(s=>s.trim()).filter(Boolean);
+    this.editor = editDialog('Проверить и исправить протокол', body, async form => {
+      const tasks = [...form.querySelectorAll('.task-editor')].map(r=>{
+        const a = {task:r.querySelector('[name=task]').value,owner:r.querySelector('[name=owner]').value,due:r.querySelector('[name=due]').value};
+        const old = n.action_items[Number(r.dataset.index)] || {};
+        const unchanged = ['task','owner','due'].every(k => a[k] === (old[k] || ''));
+        return {...a,done:!!old.done,...(unchanged ? {quote:old.quote || '',source_segment_ids:old.source_segment_ids || []} : {})};
+      });
+      await api(`/api/meetings/${this.id}/notes`,{method:'PUT',body:JSON.stringify({base_version:version,
+        summary:form.elements.summary.value,decisions:lines(form.elements.decisions.value),action_items:tasks,
+        topics:n.topics.map((t,i)=>({title:t.title,points:lines(form.elements['topic'+i].value)})),open_questions:lines(form.elements.questions.value)})});
+      await this.resync();
+    });
+    const wire = () => this.editor.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>b.closest('.task-editor').remove());
+    this.editor.querySelector('#add-task').onclick=()=>{this.editor.querySelector('#task-rows').insertAdjacentHTML('beforeend',taskRow({}));wire();}; wire();
   }
 
   renderNotes() {
@@ -389,26 +460,34 @@ class MeetingView {
       return `<span class="owner">${avatar(p)}${esc(name)}</span>`;
     };
     const sec = (title, count, body) => `<section class="nsec"><h2>${title}${count ? `<span class="n">${count}</span>` : ''}</h2>${body}</section>`;
-    const parts = [];
+    const parts = [`<div class="review-bar"><span>${n.review_status === 'approved' ? '✓ Проверено человеком' : 'Черновик — проверьте решения и ответственных'}</span><button class="btn" id="edit-notes" ${working ? 'disabled' : ''}>Исправить</button>${n.review_status !== 'approved' ? `<button class="btn primary" id="approve-notes" ${working ? 'disabled' : ''}>Я проверил протокол</button>` : ''}</div>`];
     if (working) parts.push('<div class="banner info" style="margin:0"><span class="spinner"></span>Обновляю протокол по свежей расшифровке…</div>');
     if (n.summary) parts.push(`<p class="summary">${esc(n.summary)}</p>`);
     if (n.decisions.length) parts.push(sec('Решения', n.decisions.length, `<ul class="decisions">${n.decisions.map((d) => `<li>${esc(d)}</li>`).join('')}</ul>`));
     if (n.action_items.length) parts.push(sec('Задачи', n.action_items.length, `<div class="tasks">${n.action_items.map((a, i) => {
       const key = a.task.slice(0, 80);
-      const done = this.done.has(key);
-      return `<label class="task ${done ? 'done' : ''}"><input type="checkbox" data-task="${esc(key)}" ${done ? 'checked' : ''}>
-        <span class="ttext">${esc(a.task)}</span>
+      const done = !!a.done;
+      return `<label class="task ${done ? 'done' : ''}"><input type="checkbox" data-task="${i}" ${done ? 'checked' : ''}>
+        <span class="ttext"><span class="task-title">${esc(a.task)}</span>${a.quote ? `<small class="evidence">«${esc(a.quote)}» ${a.source_checked ? '' : '· цитата требует проверки'}${a.source_segment_ids?.length ? `<button type="button" class="source-link" data-source="${a.source_segment_ids[0]}">К реплике →</button>` : ''}</small>` : '<small class="evidence">Проверьте задачу по расшифровке</small>'}</span>
         <span class="tmeta">${owner(a.owner)}${a.due ? `<span class="due">${icon('cal')}${esc(a.due)}</span>` : ''}</span></label>`;
     }).join('')}</div>`));
     if (n.topics.length) parts.push(sec('Что обсуждали', '', `<div class="topics">${n.topics.map((t) => `<div class="topic"><h3>${esc(t.title)}</h3><ul>${t.points.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>`).join('')}</div>`));
     if (n.open_questions.length) parts.push(sec('Открытые вопросы', n.open_questions.length, `<ul class="questions">${n.open_questions.map((q) => `<li>${esc(q)}</li>`).join('')}</ul>`));
     const stale = m.transcript.length - (n.based_on_segments || 0);
-    parts.push(`<div class="nfoot"><span>Составлено автоматически по ${n.based_on_segments || m.transcript.length} ${plural(n.based_on_segments || m.transcript.length, 'реплике', 'репликам', 'репликам')} за ${n.generated_in ?? '—'} с · модель работает на этом сервере</span>${stale > 0 ? `<span>После протокола добавилось реплик: ${stale}</span>` : ''}</div>`);
+    const changed = n.based_on_revision !== undefined && n.based_on_revision !== m.revision;
+    parts.push(`<div class="nfoot"><span>Составлено автоматически по ${n.based_on_segments || m.transcript.length} ${plural(n.based_on_segments || m.transcript.length, 'реплике', 'репликам', 'репликам')} за ${n.generated_in ?? '—'} с · модель работает на этом сервере</span>${changed ? `<span>Расшифровка изменена — обновите протокол</span>` : stale > 0 ? `<span>После протокола добавилось реплик: ${stale}</span>` : ''}</div>`);
     box.innerHTML = `<div class="notes">${parts.join('')}</div>`;
-    for (const c of box.querySelectorAll('[data-task]')) c.addEventListener('change', () => {
-      if (c.checked) this.done.add(c.dataset.task); else this.done.delete(c.dataset.task);
-      c.closest('.task').classList.toggle('done', c.checked);
-      try { localStorage.setItem('vm-done-' + this.id, JSON.stringify([...this.done])); } catch (e) {}
+    $('#edit-notes')?.addEventListener('click', () => this.editNotes());
+    $('#approve-notes')?.addEventListener('click', async () => {
+      if (this.m.incomplete && !confirm('Есть пропуски записи или ошибки. Вы проверили протокол с учётом этих пропусков?')) return;
+      try { await api(`/api/meetings/${this.id}/approve`, {method:'POST', body:JSON.stringify({base_version:this.m.notes_version, acknowledge_incomplete:!!this.m.incomplete})}); await this.resync(); }
+      catch (e) { toast(e.message); }
+    });
+    for (const b of box.querySelectorAll('[data-source]')) b.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); this.setTab('transcript'); this.playSegment(Number(b.dataset.source)); });
+    for (const c of box.querySelectorAll('[data-task]')) c.addEventListener('change', async () => {
+      const index = Number(c.dataset.task);
+      try { await api(`/api/meetings/${this.id}/notes/tasks/${index}`, {method:'PATCH', body:JSON.stringify({done:c.checked, task:m.notes.action_items[index].task})}); }
+      catch (e) { c.checked = !c.checked; toast(e.message); }
     });
   }
 }
@@ -434,3 +513,17 @@ function icon(name) {
 }
 
 route();
+
+function editDialog(title, body, save) {
+  const dialog = document.createElement('dialog'); dialog.className='editor';
+  dialog.innerHTML=`<form><h2>${esc(title)}</h2><div class="editor-body">${body}</div><p class="form-error" hidden></p><div class="editor-actions"><button class="btn" type="button" data-cancel>Отмена</button><button class="btn primary" type="submit">Сохранить</button></div></form>`;
+  document.body.append(dialog); dialog.showModal();
+  dialog.querySelector('[data-cancel]').onclick=()=>dialog.close();
+  dialog.onclose=()=>dialog.remove();
+  dialog.querySelector('form').onsubmit=async e=>{
+    e.preventDefault(); const button=dialog.querySelector('[type=submit]'),error=dialog.querySelector('.form-error');
+    button.disabled=true;error.hidden=true;
+    try {await save(e.target);dialog.close();}catch(ex){error.textContent=ex.message;error.hidden=false;button.disabled=false;}
+  };
+  return dialog;
+}

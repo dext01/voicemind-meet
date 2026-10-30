@@ -1,0 +1,32 @@
+name: Meet pilot checks
+on:
+  push:
+    paths: ['meetbot/**', 'tests/**', 'scripts/**', 'docker/**', 'requirements.txt', 'docker-compose.yml', '.github/workflows/meet.yml']
+  pull_request:
+    paths: ['meetbot/**', 'tests/**', 'scripts/**', 'docker/**', 'requirements.txt', 'docker-compose.yml', '.github/workflows/meet.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12', cache: pip}
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q
+      - run: python -m compileall -q meetbot scripts tools
+      - run: VM_PASSWORD=ci-validation docker compose config --quiet
+      - run: bash -n scripts/*.sh
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/app.Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

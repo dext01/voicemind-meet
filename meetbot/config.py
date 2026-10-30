@@ -53,9 +53,34 @@ class Settings:
     # Протокол
     llm_ctx_tokens: int = int(_env("LLM_CTX", "32768"))
 
+    auth_header: str = _env("AUTH_HEADER", "").strip()
+    trusted_proxies: tuple[str, ...] = field(default_factory=lambda: tuple(
+        h.strip() for h in _env("TRUSTED_PROXIES", "").split(",") if h.strip()))
+    cookie_secure: str = _env("COOKIE_SECURE", "auto")
+    metrics_token: str = _env("METRICS_TOKEN", "")
+    create_per_minute: int = int(_env("CREATE_PER_MINUTE", "6"))
+    max_body: int = int(_env("MAX_BODY", "131072"))
+    retention_days: float = float(_env("RETENTION_DAYS", "30"))
+    audio_retention_days: float = float(_env("AUDIO_RETENTION_DAYS", "7"))
+    keep_audio: bool = True
+    log_format: str = _env("LOG_FORMAT", "json")
+    log_level: str = _env("LOG_LEVEL", "INFO")
+    shutdown_timeout: float = float(_env("SHUTDOWN_TIMEOUT", "20"))
+    join_timeout: float = float(_env("JOIN_TIMEOUT", "300"))
+    max_meeting_seconds: int = int(_env("MAX_MEETING_SECONDS", "14400"))
+    max_participants: int = int(_env("MAX_PARTICIPANTS", "24"))
+    min_disk_bytes: int = int(_env("MIN_DISK_BYTES", "1073741824"))
+    notes_concurrency: int = 1
+    backup_dir: Path = field(default_factory=lambda: Path(_env("BACKUP_DIR", str(ROOT / "backups"))))
+    backup_key_file: Path = field(default_factory=lambda: Path(_env("BACKUP_KEY_FILE", str(ROOT / ".secrets" / "backup.key"))))
+
     def __post_init__(self):
         if self.max_meetings < 1 or self.max_pending < 1 or not self.allowed_hosts:
             raise ValueError("VM_MAX_MEETINGS, VM_MAX_PENDING и VM_ALLOWED_HOSTS должны быть заданы корректно")
+        if self.host not in ("127.0.0.1", "::1", "localhost") and not (self.password or self.auth_header):
+            raise ValueError("Для доступа из сети нужен VM_PASSWORD или VM_AUTH_HEADER")
+        if self.retention_days < 0 or self.audio_retention_days < 0 or self.max_body < 4096:
+            raise ValueError("Некорректные параметры хранения/размера запроса")
 
     @property
     def vad_model(self) -> Path:

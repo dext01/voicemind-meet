@@ -7,3 +7,10 @@ data/
 data-*.log
 .DS_Store
 .env
+
+.secrets/
+.runtime/
+backups*/
+data-pilot/
+data-e2e*/
+.env.*.local

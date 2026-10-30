@@ -88,6 +88,7 @@ class Transcriber:
     async def close(self) -> None:
         if self._task:
             self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
         await self._client.aclose()
 
     async def health(self) -> bool:

@@ -1,40 +1,67 @@
-# VoiceMind Meet на сервере компании.
-#   ./scripts/fetch-models.sh     # один раз: модели в ./models (~3 ГБ)
-#   docker compose up -d --build
-#   открыть http://<сервер>:8700
-# Всё работает внутри сети компании: наружу ходит только бот — в ваш Jitsi.
+# Portable CPU deployment. Mac pilot: scripts/run-local.sh (Metal).
+x-service: &service
+  restart: unless-stopped
+  init: true
+  logging: {driver: json-file, options: {max-size: '10m', max-file: '3'}}
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  stop_grace_period: 45s
 services:
   whisper:
-    build: { context: ., dockerfile: docker/ggml.Dockerfile, args: { PROJECT: whisper } }
-    command: ["-m", "/models/ggml-whisper-podlodka-turbo-q4_0.bin", "-l", "ru", "-t", "${WHISPER_THREADS:-8}",
-              "-bs", "5", "--host", "0.0.0.0", "--port", "8178"]
-    volumes: ["./models:/models:ro"]
-    restart: unless-stopped
-    healthcheck: { test: ["CMD", "curl", "-sf", "http://127.0.0.1:8178/"], interval: 10s, retries: 30 }
-
+    <<: *service
+    build: {context: ., dockerfile: docker/ggml.Dockerfile, args: {PROJECT: whisper}}
+    user: '1000:1000'
+    read_only: true
+    tmpfs: [/tmp]
+    command: ['-m', '/models/ggml-whisper-podlodka-turbo-q4_0.bin', '-l', ru, '-t', '${WHISPER_THREADS:-4}', '-bs', '5', '--host', '0.0.0.0', '--port', '8178']
+    volumes: ['./models:/models:ro']
+    healthcheck: {test: ['CMD', 'curl', '-sf', 'http://127.0.0.1:8178/'], interval: 15s, timeout: 5s, retries: 12, start_period: 90s}
   llm:
-    build: { context: ., dockerfile: docker/ggml.Dockerfile, args: { PROJECT: llama } }
-    command: ["-m", "/models/gemma-3-4b-it-Q4_K_M.gguf", "-c", "32768", "-t", "${LLM_THREADS:-8}",
-              "--parallel", "1", "--no-webui", "--host", "0.0.0.0", "--port", "8179"]
-    volumes: ["./models:/models:ro"]
-    restart: unless-stopped
-    healthcheck: { test: ["CMD", "curl", "-sf", "http://127.0.0.1:8179/health"], interval: 10s, retries: 30 }
-
+    <<: *service
+    build: {context: ., dockerfile: docker/ggml.Dockerfile, args: {PROJECT: llama}}
+    user: '1000:1000'
+    read_only: true
+    tmpfs: [/tmp]
+    command: ['-m', '/models/gemma-3-4b-it-Q4_K_M.gguf', '-c', '${VM_LLM_CTX:-16384}', '-t', '${LLM_THREADS:-4}', '--parallel', '1', '--no-webui', '--host', '0.0.0.0', '--port', '8179']
+    volumes: ['./models:/models:ro']
+    healthcheck: {test: ['CMD', 'curl', '-sf', 'http://127.0.0.1:8179/health'], interval: 15s, timeout: 5s, retries: 12, start_period: 120s}
   app:
-    build: { context: ., dockerfile: docker/app.Dockerfile }
+    <<: *service
+    build: {context: ., dockerfile: docker/app.Dockerfile}
+    read_only: true
+    tmpfs: ['/tmp:size=1g,mode=1777']
     environment:
       VM_WHISPER_URL: http://whisper:8178
       VM_LLM_URL: http://llm:8179
+      VM_LLM_CTX: ${VM_LLM_CTX:-16384}
       VM_ALLOWED_HOSTS: ${VM_ALLOWED_HOSTS:-meet.ffmuc.net,meet.jit.si}
       VM_RESOURCE_HOSTS: ${VM_RESOURCE_HOSTS:-web-cdn.jitsi.net}
-      VM_MAX_MEETINGS: ${VM_MAX_MEETINGS:-2}
+      VM_MAX_MEETINGS: ${VM_MAX_MEETINGS:-1}
       VM_MAX_PENDING: ${VM_MAX_PENDING:-96}
+      VM_LIVE_PARTIALS: ${VM_LIVE_PARTIALS:-0}
       VM_BOT_NAME: ${VM_BOT_NAME:-VoiceMind · протокол}
-      VM_PASSWORD: ${VM_PASSWORD:?задайте VM_PASSWORD в .env — пароль на веб-интерфейс}
-    volumes: ["./models:/models:ro", "./data:/data"]
-    ports: ["${VM_PORT:-8700}:8700"]
-    shm_size: 1gb          # Chromium в контейнере падает с маленьким /dev/shm
+      VM_PASSWORD: ${VM_PASSWORD:?Run scripts/pilot.py init or set VM_PASSWORD in .env}
+      VM_METRICS_TOKEN: ${VM_METRICS_TOKEN:-}
+      VM_BACKUP_DIR: /backups
+      VM_BACKUP_KEY_FILE: /run/secrets/backup_key
+      VM_RETENTION_DAYS: ${VM_RETENTION_DAYS:-30}
+      VM_AUDIO_RETENTION_DAYS: ${VM_AUDIO_RETENTION_DAYS:-7}
+    volumes: ['./models:/models:ro', 'meet-data:/data', 'meet-backups:/backups']
+    secrets: [backup_key]
+    # Access only from this machine. Remote deployment requires HTTPS reverse proxy.
+    ports: ['127.0.0.1:${VM_PORT:-8700}:8700']
+    shm_size: 1gb
     depends_on:
-      whisper: { condition: service_healthy }
-      llm: { condition: service_healthy }
-    restart: unless-stopped
+      whisper: {condition: service_healthy}
+      llm: {condition: service_healthy}
+    healthcheck:
+      test: ['CMD', 'python', '-c', 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8700/healthz", timeout=3)']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+volumes:
+  meet-data:
+  meet-backups:
+secrets:
+  backup_key:
+    file: ./.secrets/backup.key

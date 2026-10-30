@@ -24,7 +24,7 @@ RUN set -eux; \
     cp "build/bin/$target" /server
 
 FROM ${RUNTIME}
-RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 curl ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libstdc++6 curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /server /usr/local/bin/server
 ENTRYPOINT ["/usr/local/bin/server"]

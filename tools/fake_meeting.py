@@ -124,10 +124,10 @@ async def main() -> None:
             ctx = await browser.new_context(permissions=["microphone"], locale="ru-RU")
             page = await ctx.new_page()
             await page.add_init_script(FAKE_MIC_JS)
-            await page.goto(fake_url(args.url, who), wait_until="domcontentloaded")
+            await page.goto(fake_url(args.url, who), wait_until="commit", timeout=30000)
             pages[who] = page
         for who, page in pages.items():
-            for _ in range(60):
+            for _ in range(180):
                 ok = await page.evaluate("() => !!(window.APP && APP.conference && APP.conference._room"
                                          " && APP.conference._room.isJoined())")
                 if ok:

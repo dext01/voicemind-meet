@@ -37,9 +37,15 @@ def _merged(m: dict) -> list[tuple[float, str, str]]:
     return out
 
 
+def _md_cell(value: str) -> str:
+    return str(value).replace("|", "\\|").replace("\n", "<br>")
+
+
 def to_markdown(m: dict) -> str:
     n = m.get("notes") or {}
     lines = [f"# {m['title']}", "", f"*{_when(m)}*  ", f"**Участники:** {', '.join(_speakers(m))}", ""]
+    if n:
+        lines += ["> Статус: " + ("проверено человеком" if n.get("review_status") == "approved" else "черновик, требуется проверка"), ""]
     if m.get("incomplete"):
         lines += ["> ⚠ Расшифровка неполная: часть реплик не обработана. Сверьте протокол с аудио.", ""]
     if n:
@@ -49,7 +55,7 @@ def to_markdown(m: dict) -> str:
             lines += ["## Решения", ""] + [f"- {d}" for d in n["decisions"]] + [""]
         if n.get("action_items"):
             lines += ["## Задачи", "", "| Задача | Ответственный | Срок |", "|---|---|---|"]
-            lines += [f"| {a['task']} | {a['owner'] or '—'} | {a['due'] or '—'} |" for a in n["action_items"]]
+            lines += [f"| {'✓ ' if a.get('done') else ''}{_md_cell(a['task'])} | {_md_cell(a['owner'] or '—')} | {_md_cell(a['due'] or '—')} |" for a in n["action_items"]]
             lines.append("")
         if n.get("topics"):
             lines += ["## Что обсуждали", ""]
@@ -115,6 +121,8 @@ def to_docx(m: dict) -> bytes:
     p.add_run("Участники: ").bold = True
     p.add_run(", ".join(_speakers(m)))
 
+    if n:
+        doc.add_paragraph("Статус: " + ("проверено человеком" if n.get("review_status") == "approved" else "черновик, требуется проверка"))
     if m.get("incomplete"):
         doc.add_paragraph("⚠ Расшифровка неполная: часть реплик не обработана. Сверьте протокол с аудио.")
     if n.get("summary"):
@@ -138,7 +146,7 @@ def to_docx(m: dict) -> bytes:
             _shade(cell, "F3E7C9")
         for a in n["action_items"]:
             row = table.add_row().cells
-            row[0].text = a["task"]
+            row[0].text = ("✓ " if a.get("done") else "") + a["task"]
             row[1].text = a["owner"] or "—"
             row[2].text = a["due"] or "—"
         for row in table.rows:

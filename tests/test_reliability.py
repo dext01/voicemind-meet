@@ -140,11 +140,16 @@ def test_jwt_and_host_allowlist():
 def test_server_rejects_unapproved_host_and_active_limit(monkeypatch):
     from fastapi import HTTPException
     async def run():
-        monkeypatch.setattr(server, "settings", SimpleNamespace(allowed_hosts=("meet.company.ru",), max_meetings=1))
+        import dataclasses
+        from meetbot import config
+        from starlette.requests import Request
+        cfg = dataclasses.replace(config.settings, allowed_hosts=("meet.company.ru",), max_meetings=1)
+        monkeypatch.setattr(server, "settings", cfg)
+        monkeypatch.setattr(config, "settings", cfg)
         monkeypatch.setattr(server.S, "meetings", {"x": SimpleNamespace(url="https://meet.company.ru/old", status="processing")})
         for url, code in (("https://localhost/admin", 400), ("https://meet.company.ru/new", 429)):
             with pytest.raises(HTTPException) as e:
-                await server.create_meeting(server.NewMeeting(url=url))
+                await server.create_meeting(server.NewMeeting(url=url), Request({"type":"http", "client":("127.0.0.1",1), "headers":[]}))
             assert e.value.status_code == code
     asyncio.run(run())
 
@@ -197,7 +202,7 @@ def test_browser_guards_all_http_and_websocket_destinations(monkeypatch):
     async def run():
         monkeypatch.setattr(config, "settings", SimpleNamespace(allowed_hosts=("meet.company.ru",), resource_hosts=("cdn.company.ru",)))
         bot = JitsiBot(Browsers(), "https://meet.company.ru/r", "Бот", "", lambda *a: None, lambda *a: None)
-        with pytest.raises(RuntimeError, match="navigation boundary"): await bot.join()
+        with pytest.raises(RuntimeError, match="navigation boundary"): await bot.join(timeout=45)
         for url, kind, allowed in (("https://127.0.0.1/admin", "image", False),
                                    ("https://evil.example/redirect", "document", False),
                                    ("https://cdn.company.ru/lib.js", "script", True),

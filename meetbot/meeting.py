@@ -5,8 +5,12 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import hashlib
 import logging
 import secrets
+import os
+import shutil
+import re
 import time
 import wave
 from dataclasses import dataclass, field
@@ -19,6 +23,7 @@ from .asr import Transcriber, AsrResult
 from .bot import Browsers, JitsiBot, JoinError
 from .config import settings
 from .notes import NotesWriter, transcript_lines
+from .audio import Recorder, read_slice
 from .vad import SR, Segmenter, SegmenterConfig, SileroVad, Utterance
 
 log = logging.getLogger("meetbot.meeting")
@@ -54,35 +59,17 @@ class _Track:
                              on_utterance=self._utterance, on_speech=self._speech)
         self.open_start: float | None = None
         self.last_text = ""
-        self._wav: wave.Wave_write | None = None
-        self._written = 0.0                      # сколько секунд уже в файле
+        self.recorder: Recorder | None = None
 
     def feed(self, t: float, pcm: np.ndarray) -> None:
-        self._record(t, pcm)
+        if self.recorder is None:
+            self.recorder = Recorder(self.m.dir / "audio" / f"{self.pid}.wav")
+        self.recorder.write(t, pcm)
         self.seg.feed(t, pcm)
-
-    def _record(self, t: float, pcm: np.ndarray) -> None:
-        if self._wav is None:
-            path = self.m.dir / "audio" / f"{self.pid}.wav"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self._wav = wave.open(str(path), "wb")
-            self._wav.setnchannels(1)
-            self._wav.setsampwidth(2)
-            self._wav.setframerate(SR)
-        gap = t - self._written
-        if gap > 0.05:                          # участник молчал с выключенным микрофоном
-            self._wav.writeframesraw(np.zeros(int(gap * SR), dtype="<i2").tobytes())
-            self._written += int(gap * SR) / SR
-        elif gap < -0.05:
-            return
-        self._wav.writeframesraw((np.clip(pcm, -1, 1) * 32767).astype("<i2").tobytes())
-        self._written += len(pcm) / SR
 
     def close(self) -> None:
         self.seg.flush()
-        if self._wav:
-            self._wav.close()
-            self._wav = None
+        if self.recorder: self.recorder.close()
 
     def _speech(self, on: bool) -> None:
         p = self.m.participant(self.pid)
@@ -96,35 +83,14 @@ class _Track:
             if not len(u.pcm):
                 m.emit({"type": "partial", "id": self.pid, "start": u.start, "text": ""})
                 return
-            m.pending += 1
-            m._drained.clear()
-        else:
+            if self.recorder: self.recorder.checkpoint()
+            m.enqueue_audio(self.pid, u.start, u.end, u.pcm, m.prompt(self))
+        elif settings.live_partials:
             self.open_start = u.start
-        start, end, final = u.start, u.end, u.final
-
-        async def done(result: AsrResult) -> None:
-            if m.deleted:
-                return
-            if final:
-                m.pending -= 1
-                if result.error:
-                    m.failed_utterance(self.pid, start, end, result.error)
-                else:
-                    m.add_segment(self.pid, start, end, result.text)
-                    if result.text:
-                        self.last_text = result.text
-                if m.pending == 0:
-                    m._drained.set()
-            elif self.open_start == start and result.text:
-                m.emit({"type": "partial", "id": self.pid, "start": start, "text": result.text})
-
-        if final or settings.live_partials:
-            accepted = m.asr.submit(f"{m.id}:{self.pid}", u.pcm, m.prompt(self), final, done)
-            if final and not accepted:
-                m.pending -= 1
-                m.failed_utterance(self.pid, start, end, "Очередь переполнена. Аудио сохранено.")
-                if m.pending == 0:
-                    m._drained.set()
+            async def done(result):
+                if not m.deleted and self.open_start == u.start and result.text:
+                    m.emit({"type": "partial", "id": self.pid, "start": u.start, "text": result.text})
+            m.asr.submit(f"{m.id}:{self.pid}", u.pcm, m.prompt(self), False, done)
 
 
 class Meeting:
@@ -154,6 +120,14 @@ class Meeting:
         self.latencies: list[float] = []
         self.failures: list[dict] = []
         self.deleted = False
+        self.jobs: list[dict] = []
+        self.incidents: list[dict] = []
+        self.revision = 0
+        self.join_phase = ""
+        self.room_password = ""
+        self._reconnect_task: asyncio.Task | None = None
+        self._accepting_tail = False
+        self._retry_lock = asyncio.Lock()
         self._drained = asyncio.Event()
         self._drained.set()
         self.subscribers: set[asyncio.Queue] = set()
@@ -183,6 +157,7 @@ class Meeting:
             "created_at": self.created_at, "started_at": self.started_at, "ended_at": self.ended_at,
             "duration": round(self.duration(), 1), "participants": [p.name for p in self.participants.values()],
             "segments": len(self.segments), "has_notes": self.notes is not None,
+            "excerpt": ((self.notes or {}).get("summary") or "")[:220], "error": self.error,
         }
 
     def display_title(self) -> str:
@@ -199,11 +174,109 @@ class Meeting:
             "transcript": sorted(self.segments, key=lambda s: s["start"]), "chat": self.chat,
             "notes": self.notes, "notes_status": self.notes_status, "notes_error": self.notes_error,
             "notes_at": self.notes_at, "pending": self.pending, "now": round(self.now(), 2),
-            "failures": self.failures, "incomplete": bool(self.failures),
+            "failures": self.failures, "incomplete": bool(self.failures or self.incidents),
+            "incidents": self.incidents, "jobs": self.jobs, "revision": self.revision,
+            "join_phase": self.join_phase,
+            "notes_version": self.notes_version(),
         }
 
     def names(self) -> dict[str, str]:
         return {p.id: p.name for p in self.participants.values()}
+
+    # --- правки из интерфейса -------------------------------------------------
+
+    def notes_version(self) -> str:
+        """Отпечаток протокола: интерфейс присылает его обратно, чтобы не затереть чужую правку."""
+        if not self.notes:
+            return ""
+        raw = json.dumps(self.notes, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha1(raw.encode()).hexdigest()[:12]
+
+    def set_title(self, title: str) -> None:
+        """Пустое название — снова автоматическое (из протокола или по дате)."""
+        self.title = " ".join(title.split())[:120]
+        self.emit({"type": "title", "title": self.display_title(), "user_title": self.title})
+        self.save_soon(0.1)
+
+    def edit_segment(self, sid: int, text: str) -> dict | None:
+        text = " ".join(text.split())
+        for s in self.segments:
+            if s.get("id") == sid:
+                if text and s["text"] != text:
+                    s.setdefault("asr_text", s["text"])     # исходный вариант распознавания
+                    s["text"] = text
+                    s["edited"] = True
+                    self.revision += 1
+                    if self.notes: self.notes["review_status"] = "draft"
+                    self.emit({"type": "segment_update", "segment": s})
+                    self.save_soon(0.1)
+                return s
+        return None
+
+    def verify_sources(self, notes, segments=None, strict=False):
+        segments = self.segments if segments is None else segments
+        names = self.names()
+        by_id = {s["id"]: s for s in segments}
+        for task in notes.get("action_items", []):
+            if strict and task.get("owner") not in names.values(): task["owner"] = ""
+            if "quote" not in task and not task.get("source_segment_ids"): continue
+            ids = [i for i in task.get("source_segment_ids", []) if i in by_id]
+            task["source_segment_ids"] = ids
+            quote_text = task.get("quote", "").strip('«»" ')
+            for i in ids:
+                label = names.get(by_id[i]["speaker_id"], "") + ":"
+                if quote_text.casefold().startswith(label.casefold()):
+                    quote_text = quote_text[len(label):].strip()
+                    break
+            task["quote"] = quote_text
+            quote = " ".join(quote_text.casefold().split())
+            source = " ".join(by_id[i]["text"] for i in ids).casefold()
+            task["source_checked"] = bool(quote and quote in " ".join(source.split()))
+
+    def set_notes(self, notes: dict) -> dict:
+        """Протокол, исправленный человеком. Служебные поля генерации сохраняются."""
+        keep = {k: v for k, v in (self.notes or {}).items()
+                if k not in ("summary", "decisions", "action_items", "topics", "open_questions")}
+        self.notes = {**keep, **notes, "edited": True, "edited_at": round(time.time(), 1),
+                      "review_status": "draft", "based_on_revision": self.revision}
+        self.verify_sources(self.notes)
+        self.notes_status = "ready"
+        self.emit({"type": "notes", "notes": self.notes, "title": self.display_title(),
+                   "notes_version": self.notes_version()})
+        self.save_soon(0.1)
+        return self.notes
+
+    def set_task_done(self, index: int, done: bool) -> bool:
+        items = (self.notes or {}).get("action_items") or []
+        if not 0 <= index < len(items):
+            return False
+        items[index]["done"] = bool(done)
+        self.emit({"type": "task_done", "index": index, "done": bool(done),
+                   "notes_version": self.notes_version()})
+        self.save_soon(0.1)
+        return True
+
+    def search(self, q: str) -> dict | None:
+        """Где в встрече встречается запрос: для поиска по списку встреч."""
+        q = q.casefold().strip()
+        if not q:
+            return {}
+        if q in self.display_title().casefold():
+            return {"where": "title"}
+        for p in self.participants.values():
+            if q in p.name.casefold():
+                return {"where": "participant", "text": p.name}
+        for s in sorted(self.segments, key=lambda s: s["start"]):
+            i = s["text"].casefold().find(q)
+            if i >= 0:
+                a = max(0, i - 60)
+                cut = s["text"][a:i + len(q) + 80]
+                return {"where": "text", "speaker": s.get("speaker", ""), "start": s["start"],
+                        "text": ("…" if a else "") + cut + ("…" if i + len(q) + 80 < len(s["text"]) else "")}
+        summary = (self.notes or {}).get("summary") or ""
+        if q in summary.casefold():
+            return {"where": "notes", "text": summary[:200]}
+        return None
 
     # --- события ------------------------------------------------------------
 
@@ -213,7 +286,9 @@ class Meeting:
             try:
                 q.put_nowait(ev)
             except asyncio.QueueFull:
-                pass
+                # A slow client must get a coherent snapshot, not silently lose decisions.
+                while not q.empty(): q.get_nowait()
+                q.put_nowait({"type": "snapshot", "meeting": self.full()})
 
     def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=2000)
@@ -247,7 +322,15 @@ class Meeting:
         p = self.participants.get(pid)
         if not p or not name.strip():
             return
+        old_name = p.name
         p.name = name.strip()[:60]
+        if old_name == p.name: return
+        self.revision += 1
+        if self.notes:
+            for task in self.notes.get("action_items", []):
+                if task.get("owner") == old_name: task["owner"] = p.name
+            self.notes["review_status"] = "draft"
+            self.emit({"type": "notes", "notes": self.notes, "title": self.display_title(), "notes_version": self.notes_version()})
         for s in self.segments:
             if s["speaker_id"] == pid:
                 s["speaker"] = p.name
@@ -282,6 +365,7 @@ class Meeting:
         seg = {"id": self._seq, "speaker_id": pid, "speaker": p.name, "start": round(start, 2),
                "end": round(end, 2), "text": text}
         self.segments.append(seg)
+        self.revision += 1
         lag = self.now() - end
         self.latencies.append(lag)
         log.info("реплика %s %.1f–%.1f с, текст через %.2f с после конца фразы", p.name, start, end, lag)
@@ -291,6 +375,11 @@ class Meeting:
     # --- бот ----------------------------------------------------------------
 
     def _on_audio(self, pid: str, t: float, pcm: np.ndarray) -> None:
+        if self.deleted or (self.status not in ("joining", "live", "reconnecting") and not self._accepting_tail): return
+        if not np.isfinite(t) or t < 0 or t > min(self.now() + 30, settings.max_meeting_seconds + 30): return
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid): return
+        if pid not in self.participants and len(self.participants) >= settings.max_participants:
+            self._spawn(self.stop(reason="participant_limit")); return
         tr = self._tracks.get(pid)
         if tr is None:
             self.participant(pid)
@@ -300,6 +389,12 @@ class Meeting:
     def _on_event(self, ev: dict) -> None:
         kind = ev.get("type")
         if kind in ("joined", "name", "track") and ev.get("id"):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(ev["id"])): return
+            if ev["id"] not in self.participants and len(self.participants) >= settings.max_participants:
+                if self.status in ("joining", "live", "reconnecting"):
+                    self.incidents.append({"reason": "Превышен лимит участников", "start": self.now(), "end": self.now()})
+                    self._spawn(self.stop(reason="participant_limit"))
+                return
             p = self.participant(ev["id"], ev.get("name", ""))
             if kind == "name" and ev.get("name"):
                 self.rename(ev["id"], ev["name"])
@@ -316,25 +411,43 @@ class Meeting:
             self.emit({"type": "participant", "participant": p.public()})
             self.save_soon()
         elif kind == "chat" and ev.get("text"):
-            msg = {"t": round(self.now(), 1), "id": ev.get("id"), "name": ev.get("name") or "", "text": ev["text"]}
+            msg = {"t": round(self.now(), 1), "id": ev.get("id"), "name": ev.get("name") or "", "text": str(ev["text"])[:4000]}
+            if len(self.chat) >= 1000: return
             self.chat.append(msg)
             self.emit({"type": "chat", "message": msg})
             self.save_soon()
-        elif kind == "ended":
-            self._spawn(self.stop(reason=ev.get("reason", "")))
+        elif kind == "joining_phase":
+            self.join_phase = ev.get("phase", "")
+            self.emit(ev)
+        elif kind == "ended" and self.status in ("joining", "live", "reconnecting"):
+            if (ev.get("reason") in ("connection", "failed", "crash") or str(ev.get("reason", "")).startswith("failed:")) and self.started_at:
+                if self._reconnect_task is None or self._reconnect_task.done():
+                    self._reconnect_task = asyncio.create_task(self._reconnect())
+                    self._tasks.add(self._reconnect_task)
+                    self._reconnect_task.add_done_callback(self._tasks.discard)
+            else:
+                self._spawn(self.stop(reason=ev.get("reason", "")))
 
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        def finished(t):
+            self._tasks.discard(t)
+            if not t.cancelled() and t.exception():
+                log.error("фоновая задача встречи завершилась с ошибкой", exc_info=t.exception())
+        task.add_done_callback(finished)
 
     async def start(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.save()
         self._bot = JitsiBot(self.browsers, self.url, settings.bot_name, settings.join_message,
                              self._on_audio, self._on_event)
+        self._bot.room_password = self.room_password
         try:
             roster = await self._bot.join()
+        except asyncio.CancelledError:
+            await self._bot.leave()
+            raise
         except (JoinError, ValueError) as e:
             await self._bot.leave()
             self._set_status("error", str(e))
@@ -342,12 +455,12 @@ class Meeting:
         except Exception as e:
             log.exception("бот не вошёл")
             await self._bot.leave()
-            self._set_status("error", f"Не удалось подключиться: {e}")
+            self._set_status("error", "Не удалось подключиться. Проверьте сервер и ссылку.")
             return
-        if self.status != "joining" or self.deleted:
+        if self.status not in ("joining", "reconnecting") or self.deleted:
             await self._bot.leave()
             return
-        self.started_at = time.time()
+        self.started_at = self.started_at or time.time()
         for r in roster:
             self.participant(r["id"], r.get("name", ""))
         self._set_status("live")
@@ -356,6 +469,12 @@ class Meeting:
     async def _watch_room(self) -> None:
         while self.status == "live":
             await asyncio.sleep(2)
+            if self.status != "live": return
+            if self.now() > settings.max_meeting_seconds:
+                await self.stop(reason="duration_limit"); return
+            if shutil.disk_usage(self.dir).free < settings.min_disk_bytes:
+                self.incidents.append({"reason": "Недостаточно места на диске", "start": self.now(), "end": self.now()})
+                await self.stop(reason="disk_full"); return
             present = [p for p in self.participants.values() if p.left_at is None]
             if present:
                 self._empty_since = None
@@ -367,14 +486,20 @@ class Meeting:
             self.emit({"type": "tick", "pending": self.pending})
 
     async def stop(self, reason: str = "user") -> None:
-        if self.status not in ("live", "joining"):
+        if self.status not in ("live", "joining", "waiting", "reconnecting"):
             return
         log.info("встреча %s завершается: %s", self.id, reason)
         # Если все разошлись, встреча кончилась тогда, а не когда бот дождался таймаута.
         self.ended_at = self._empty_since if reason == "empty" and self._empty_since else time.time()
+        self._accepting_tail = True
         self._set_status("processing")
+        if self._reconnect_task and self._reconnect_task is not asyncio.current_task():
+            self._reconnect_task.cancel()
+            await asyncio.gather(self._reconnect_task, return_exceptions=True)
         if self._bot:
-            await self._bot.leave()
+            try: await self._bot.leave()
+            finally: self._accepting_tail = False
+        else: self._accepting_tail = False
         for tr in list(self._tracks.values()):
             tr.close()
         self._tracks.clear()
@@ -386,6 +511,115 @@ class Meeting:
             await self.make_notes()
         self._set_status("done")
 
+    async def _reconnect(self):
+        self._set_status("reconnecting")
+        gap = {"reason": "Потеря соединения", "start": self.now(), "end": self.now()}
+        self.incidents.append(gap)
+        if self._bot: await self._bot.leave()
+        for tr in list(self._tracks.values()): tr.close()
+        self._tracks.clear()
+        for attempt in range(3):
+            if self.status != "reconnecting": return
+            await asyncio.sleep(min(10, 2 ** attempt))
+            base = self.now()
+            def audio(pid, t, pcm): self._on_audio(pid, base + t, pcm)
+            bot = JitsiBot(self.browsers, self.url, settings.bot_name, "", audio, self._on_event)
+            bot.room_password = self.room_password
+            self._bot = bot
+            try:
+                roster = await bot.join(timeout=min(settings.join_timeout, 45))
+                if self.status != "reconnecting": await bot.leave(); return
+                for p in self.participants.values(): p.left_at = round(self.now(), 1)
+                for p in roster:
+                    person = self.participant(p["id"], p.get("name", "")); person.left_at = None
+                gap["end"] = self.now()
+                self._set_status("live")
+                self._spawn(self._watch_room())
+                return
+            except asyncio.CancelledError:
+                await bot.leave(); raise
+            except Exception:
+                await bot.leave()
+        gap["end"] = self.now()
+        await self.stop(reason="connection")
+
+    def enqueue_audio(self, pid, start, end, pcm, prompt="", job=None):
+        if self.deleted: return
+        if job is None:
+            job = {"id": secrets.token_hex(8), "speaker_id": pid, "start": start, "end": end, "status": "queued"}
+            self.jobs.append(job)
+        else:
+            job["status"] = "queued"
+        self.pending += 1; self._drained.clear()
+        # Durable intent BEFORE scheduling ASR: restart can recover the exact range from WAV.
+        try: self.save()
+        except Exception:
+            self.pending -= 1; job["status"] = "error"
+            if self.pending == 0: self._drained.set()
+            raise
+        async def done(result):
+            if self.deleted: return
+            self.pending -= 1
+            try:
+                job["status"] = "error" if result.error else "done"
+                self.failures = [x for x in self.failures if x.get("id") != job["id"]]
+                if result.error:
+                    self.failed_utterance(pid, start, end, result.error)
+                    self.failures[-1]["id"] = job["id"]
+                elif not any(s.get("job_id") == job["id"] for s in self.segments):
+                    self.add_segment(pid, start, end, result.text)
+                    if result.text: self.segments[-1]["job_id"] = job["id"]
+                self.save()
+            except Exception:
+                job["status"] = "error"
+                self.failures = [f for f in self.failures if f.get("id") != job["id"]]
+                self.failed_utterance(pid, start, end, "Ошибка записи результата на диск. Проверьте свободное место.")
+                self.failures[-1]["id"] = job["id"]
+                log.exception("Не удалось сохранить результат распознавания")
+                raise
+            finally:
+                if self.pending == 0: self._drained.set()
+        accepted = self.asr.submit(f"{self.id}:{pid}", pcm, prompt, True, done)
+        if not accepted:
+            self.pending -= 1; job["status"] = "error"
+            self.failed_utterance(pid, start, end, "Очередь переполнена. Аудио сохранено.")
+            self.failures[-1]["id"] = job["id"]
+            if self.pending == 0: self._drained.set()
+            self.save()
+
+    async def retry_failed(self):
+        async with self._retry_lock:
+            if self.status in ("live", "joining", "reconnecting") or self.deleted: return
+            self._set_status("processing")
+            if not self.jobs and self.failures:
+                self.jobs = [{**f, "id": secrets.token_hex(8), "status": "error"} for f in self.failures if f.get("speaker_id")]
+                self.failures = []
+            for job in list(self.jobs):
+                if job.get("status") not in ("error", "queued"): continue
+                pid = job["speaker_id"]
+                try:
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid): raise ValueError("Неверный участник")
+                    pcm = await asyncio.to_thread(read_slice, self.dir / "audio" / f"{pid}.wav", job["start"], job["end"])
+                except (OSError, ValueError) as e:
+                    self.failures = [f for f in self.failures if f.get("id") != job["id"]]
+                    self.failed_utterance(pid, job["start"], job["end"], str(e))
+                    self.failures[-1]["id"] = job["id"]
+                    job["status"] = "error"
+                    continue
+                self.enqueue_audio(pid, job["start"], job["end"], pcm, job=job)
+                await self._drained.wait()
+            if self.segments: await self.make_notes()
+            self._set_status("done")
+            self.save()
+
+    def mark_interrupted(self, reason):
+        self.status = "interrupted"; self.error = reason
+        self.ended_at = self.ended_at or time.time()
+        for tr in list(self._tracks.values()):
+            if tr.recorder: tr.recorder.close()
+        self._tracks.clear()
+        self.save()
+
     # --- протокол -----------------------------------------------------------
 
     async def make_notes(self) -> None:
@@ -394,6 +628,8 @@ class Meeting:
             self.notes_error = ""
             self.emit({"type": "notes_status", "status": "working"})
             names = self.names()
+            segments = [dict(s) for s in self.segments]
+            revision = self.revision
             speakers = [names[i] for i in dict.fromkeys(s["speaker_id"] for s in self.segments) if i in names]
             others = [p.name for p in self.participants.values() if p.name not in speakers]
             t0 = time.time()
@@ -401,7 +637,7 @@ class Meeting:
                 notes = await self.notes_writer.write(
                     title=self.title, date=dt.datetime.fromtimestamp(self.started_at or self.created_at),
                     participants=speakers + others,
-                    lines=transcript_lines(self.segments, names),
+                    lines=[f"[#{s['id']}] [{int(s['start']) // 60:02d}:{int(s['start']) % 60:02d}] {names.get(s['speaker_id'], '?')}: {s['text']}" for s in segments],
                     chat=[f"{c['name']}: {c['text']}" for c in self.chat])
             except Exception as e:
                 log.exception("протокол не получился")
@@ -410,13 +646,16 @@ class Meeting:
                 self.emit({"type": "notes_status", "status": "error", "error": self.notes_error})
                 self.save_soon(0.1)
                 return
+            notes["review_status"] = "draft"
+            self.verify_sources(notes, segments, strict=True)
             notes["generated_in"] = round(time.time() - t0, 1)
-            notes["based_on_segments"] = len(self.segments)
-            notes["incomplete"] = bool(self.failures)
+            notes["based_on_segments"] = len(segments)
+            notes["based_on_revision"] = revision
+            notes["incomplete"] = bool(self.failures or self.incidents)
             self.notes = notes
             self.notes_status = "ready"
             self.notes_at = time.time()
-            self.emit({"type": "notes", "notes": notes, "title": self.display_title()})
+            self.emit({"type": "notes", "notes": notes, "title": self.display_title(), "notes_version": self.notes_version()})
             self.save_soon(0.1)
 
     # --- хранение -----------------------------------------------------------
@@ -451,7 +690,9 @@ class Meeting:
             return
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.dir / "meeting.json.tmp"
-        tmp.write_text(json.dumps(self.to_json(), ensure_ascii=False, indent=1), encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(self.to_json(), f, ensure_ascii=False, indent=1)
+            f.flush(); os.fsync(f.fileno())
         tmp.replace(self.dir / "meeting.json")
 
     def save_soon(self, delay: float = 2.0) -> None:
@@ -464,9 +705,10 @@ class Meeting:
         self.ended_at = d.get("ended_at")
         self.status = d.get("status", "done")
         self.error = d.get("error", "")
-        if self.status in ("joining", "live", "processing"):
+        if self.status in ("joining", "live", "processing", "waiting", "reconnecting"):
             # Сервер перезапускали во время встречи — запись обрывается на этом месте.
-            self.status = "done"
+            self.status = "interrupted"
+            self.error = "Сервис перезапущен во время встречи. Можно восстановить сохранённые реплики."
             self.ended_at = self.ended_at or (self.started_at or self.created_at) + max(
                 [s["end"] for s in d.get("transcript", [])] or [0])
         for p in d.get("participants", []):
@@ -476,6 +718,28 @@ class Meeting:
         self.segments = d.get("transcript", [])
         self.chat = d.get("chat", [])
         self.failures = d.get("failures", [])
+        self.jobs = d.get("jobs", [])
+        self.incidents = d.get("incidents", [])
+        self.revision = d.get("revision", len(self.segments))
+        for job in self.jobs:
+            if job.get("status") == "queued":
+                job["status"] = "error"
+                self.failures = [f for f in self.failures if f.get("id") != job["id"]]
+                self.failures.append({**job, "error": "Распознавание прервано перезапуском"})
+        if self.status == "interrupted" and d.get("status") != "interrupted":
+            self.incidents.append({"reason": "Перезапуск сервиса", "start": self.duration(), "end": self.duration()})
+        if self.status == "interrupted":
+            for path in (self.dir / "audio").glob("*.wav"):
+                pid = path.stem
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid): continue
+                end = max(0, (path.stat().st_size - 44) // 2) / SR
+                start = max([j.get("end", 0) for j in self.jobs if j.get("speaker_id") == pid] +
+                            [v.get("end", 0) for v in self.segments if v.get("speaker_id") == pid] + [0])
+                while end - start >= .3:
+                    stop = min(end, start + 24)
+                    job = {"id": secrets.token_hex(8), "speaker_id": pid, "start": start,
+                           "end": stop, "status": "error", "error": "Хвост аудио после перезапуска"}
+                    self.jobs.append(job); self.failures.append(dict(job)); start = stop
         self.notes = d.get("notes")
         self.notes_status = "ready" if self.notes else "none"
         self.notes_at = d.get("notes_at")

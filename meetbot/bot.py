@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 import logging
 import re
 from pathlib import Path
@@ -125,25 +126,36 @@ class JitsiBot:
         self._frame0: int | None = None
         self._watch: asyncio.Task | None = None
         self.closed = asyncio.Event()
+        self.room_password = ""
+        self._intentional_leave = False
+        self._audio_closed = False
+        self._last_phase = ""
 
     # --- вызовы из страницы -------------------------------------------------
 
     def _audio(self, pid: str, frame: float, b64: str) -> None:
-        if self._frame0 is None:
-            self._frame0 = int(frame)
-        pcm = np.frombuffer(base64.b64decode(b64), dtype="<i2").astype(np.float32) / 32768.0
+        if self._audio_closed or not isinstance(b64, str) or len(b64) > 16000: return
+        if not isinstance(frame, (int, float)) or not math.isfinite(frame) or frame < 0: return
+        try:
+            raw = base64.b64decode(b64, validate=True)
+            if len(raw) % 2 or len(raw) > SR: return
+            pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        except (ValueError, TypeError): return
+        if self._frame0 is None: self._frame0 = int(frame)
         self.on_audio(pid, (int(frame) - self._frame0) / SR, pcm)
 
     async def _event(self, ev: dict) -> None:
+        if self._intentional_leave and ev.get("type") == "ended": return
         res = self.on_event(ev)
         if asyncio.iscoroutine(res):
             await res
-        if ev.get("type") == "ended":
-            self.closed.set()
+        if ev.get("type") == "ended": self.closed.set()
 
     # --- жизненный цикл -----------------------------------------------------
 
-    async def join(self, timeout: float = 45.0) -> list[dict]:
+    async def join(self, timeout: float | None = None) -> list[dict]:
+        from .config import settings
+        timeout = timeout or settings.join_timeout
         browser = await self.browsers.browser()
         self._ctx = await browser.new_context(permissions=[], service_workers="block",
                                               viewport={"width": 960, "height": 600},
@@ -152,8 +164,11 @@ class JitsiBot:
         await page.expose_function("vmAudio", self._audio)
         await page.expose_function("vmEvent", self._event)
         await page.add_init_script(_CAPTURE_JS)
-        page.on("close", lambda _p: self.closed.set())
-        page.on("crash", lambda _p: self.closed.set())
+        def disconnected(*_args):
+            if not self._intentional_leave:
+                asyncio.create_task(self._event({"type": "ended", "reason": "connection"}))
+        page.on("close", disconnected)
+        page.on("crash", disconnected)
 
         from .config import settings
         check_host(self.url, settings.allowed_hosts)
@@ -174,14 +189,20 @@ class JitsiBot:
             ws.connect_to_server()
         await self._ctx.route("**/*", guard)
         await self._ctx.route_web_socket("**/*", guard_websocket)
-        await page.goto(join_url(self.url, self.bot_name), wait_until="domcontentloaded")
+        await page.goto(join_url(self.url, self.bot_name), wait_until="commit", timeout=min(timeout, 45) * 1000)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         prejoin_clicked = False
         while True:
             st = await page.evaluate("() => window.__vm && window.__vm.state()")
-            if st and st.get("joined"):
-                break
+            if self._intentional_leave: raise JoinError("Подключение отменено")
+            if st and st.get("joined"): break
+            phase = await self._phase(page)
+            if phase != self._last_phase:
+                self._last_phase = phase
+                await self._event({"type": "joining_phase", "phase": phase})
+            if phase == "password" and self.room_password:
+                await self._enter_password(page)
             if not prejoin_clicked:
                 prejoin_clicked = await self._try_prejoin(page)
             if loop.time() > deadline:
@@ -193,6 +214,20 @@ class JitsiBot:
         self._frame0 = int(res.get("frame") or 0)
         self._watch = asyncio.create_task(self._watchdog())
         return res.get("roster", [])
+
+    async def _phase(self, page):
+        text = (await page.locator("body").inner_text()).lower()
+        if any(x in text for x in ("lobby", "лобби", "ask to join", "попросить войти")): return "lobby"
+        if any(x in text for x in ("password required", "password to join", "password protected", "пароль конференции", "пароль встречи", "введите пароль")): return "password"
+        if any(x in text for x in ("moderator", "модератор")): return "moderator"
+        return "connecting"
+
+    async def _enter_password(self, page):
+        field = page.locator('input[type="password"]:visible')
+        if await field.count():
+            await field.first.fill(self.room_password)
+            await field.first.press("Enter")
+            await asyncio.sleep(1)
 
     async def _try_prejoin(self, page: Page) -> bool:
         """Если на сервере нельзя отключить экран «перед входом» из ссылки — проходим его сами."""
@@ -217,7 +252,7 @@ class JitsiBot:
         except Exception:
             text = ""
         if "пароль" in text or "password" in text:
-            return "Комната защищена паролем — бот пока не умеет его вводить."
+            return "Не удалось войти: проверьте пароль комнаты."
         if "лобби" in text or "lobby" in text or "попросить войти" in text or "ask to join" in text:
             return "Бот ждёт в лобби: впустите «%s» в созвоне и запустите заново." % self.bot_name
         if "модератор" in text or "moderator" in text or "log in" in text or "войдите" in text:
@@ -247,13 +282,16 @@ class JitsiBot:
                 pass
 
     async def leave(self) -> None:
-        if self._watch:
+        self._intentional_leave = True
+        if self._watch and self._watch is not asyncio.current_task():
             self._watch.cancel()
+            await asyncio.gather(self._watch, return_exceptions=True)
         if self._page and not self._page.is_closed():
             try:
                 await asyncio.wait_for(self._page.evaluate("() => window.__vm.leave()"), 5)
             except Exception:
                 pass
+        self._audio_closed = True
         if self._ctx:
             try:
                 await self._ctx.close()
