@@ -34,9 +34,14 @@ def normalize_url(url: str) -> str:
         url = "https://" + url
     parts = urlsplit(url)
     room = parts.path.strip("/")
-    if not parts.netloc or not room:
+    if (not parts.hostname or not room or parts.username or parts.password
+            or parts.scheme not in ("http", "https")):
         raise ValueError("Нужна ссылка на комнату, например https://meet.example.ru/planerka")
-    return urlunsplit(("https", parts.netloc, "/" + room, "", ""))
+    try:
+        parts.port
+    except ValueError as e:
+        raise ValueError("Неверный порт сервера") from e
+    return urlunsplit(("https", parts.netloc, "/" + room, parts.query, ""))
 
 
 def join_url(url: str, bot_name: str) -> str:
@@ -60,6 +65,15 @@ def join_url(url: str, bot_name: str) -> str:
     }
     frag = "&".join(f"{k}={quote(v, safe='')}" for k, v in cfg.items())
     return f"{normalize_url(url)}#{frag}"
+
+
+def check_host(url: str, allowed_hosts: tuple[str, ...]) -> None:
+    parts = urlsplit(url)
+    authority = (parts.hostname or "").lower()
+    if parts.port and parts.port != 443:
+        authority += f":{parts.port}"
+    if parts.scheme != "https" or parts.username or parts.password or authority not in allowed_hosts:
+        raise ValueError("Сервер не разрешён. Добавьте доверенный Jitsi в VM_ALLOWED_HOSTS.")
 
 
 class Browsers:
@@ -131,7 +145,7 @@ class JitsiBot:
 
     async def join(self, timeout: float = 45.0) -> list[dict]:
         browser = await self.browsers.browser()
-        self._ctx = await browser.new_context(permissions=["microphone", "camera"],
+        self._ctx = await browser.new_context(permissions=[], service_workers="block",
                                               viewport={"width": 960, "height": 600},
                                               locale="ru-RU")
         page = self._page = await self._ctx.new_page()
@@ -141,6 +155,25 @@ class JitsiBot:
         page.on("close", lambda _p: self.closed.set())
         page.on("crash", lambda _p: self.closed.set())
 
+        from .config import settings
+        check_host(self.url, settings.allowed_hosts)
+        async def guard(route):
+            try:
+                check_host(route.request.url, settings.allowed_hosts if route.request.resource_type == "document"
+                           else settings.allowed_hosts + settings.resource_hosts)
+            except ValueError:
+                await route.abort()
+                return
+            await route.continue_()
+        async def guard_websocket(ws):
+            try:
+                check_host(ws.url.replace("wss://", "https://", 1), settings.allowed_hosts + settings.resource_hosts)
+            except ValueError:
+                await ws.close(code=1008, reason="Host not allowed")
+                return
+            ws.connect_to_server()
+        await self._ctx.route("**/*", guard)
+        await self._ctx.route_web_socket("**/*", guard_websocket)
         await page.goto(join_url(self.url, self.bot_name), wait_until="domcontentloaded")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout

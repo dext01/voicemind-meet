@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .asr import Transcriber
-from .bot import Browsers, normalize_url
+from .bot import Browsers, normalize_url, check_host
 from .config import settings
 from .export import to_docx, to_markdown
 from .meeting import Meeting, new_id
@@ -64,6 +64,9 @@ async def lifespan(_app: FastAPI):
     for m in S.meetings.values():
         if m.status in ("live", "joining"):
             await m.stop(reason="shutdown")
+    for m in S.meetings.values():
+        await m.finish_tasks()
+        m.save()
     await S.browsers.close()
     await S.asr.close()
     await S.notes.close()
@@ -146,11 +149,14 @@ async def list_meetings():
 async def create_meeting(body: NewMeeting):
     try:
         url = normalize_url(body.url)
+        check_host(url, settings.allowed_hosts)
     except ValueError as e:
         raise HTTPException(400, str(e))
     for m in S.meetings.values():
         if m.url == url and m.status in ("joining", "live"):
             return m.summary()          # бот уже в этой комнате
+    if sum(m.status in ("joining", "live", "processing") for m in S.meetings.values()) >= settings.max_meetings:
+        raise HTTPException(429, "Достигнут лимит одновременных встреч. Дождитесь завершения обработки.")
     m = Meeting(new_id(), url, body.title.strip(), body.glossary.strip(),
                 asr=S.asr, notes=S.notes, browsers=S.browsers)
     S.meetings[m.id] = m
@@ -195,6 +201,7 @@ async def delete_meeting(mid: str):
     m = _get(mid)
     if m.status in ("live", "joining", "processing"):
         raise HTTPException(409, "Сначала завершите встречу")
+    await m.dispose()
     S.meetings.pop(mid, None)
     shutil.rmtree(m.dir, ignore_errors=True)
     return {"ok": True}

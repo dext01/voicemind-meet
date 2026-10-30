@@ -201,6 +201,9 @@ class MeetingView {
         this.renderTranscript(); this.renderPeople();
         return;
       }
+      case 'failure':
+        m.failures = [...(m.failures || []), ev.failure]; m.incomplete = true;
+        m.pending = ev.pending; this.renderHead(); return;
       case 'chat':
         m.chat.push(ev.message); this.renderChat(); return;
       case 'notes_status':
@@ -280,6 +283,7 @@ class MeetingView {
     else if (m.status === 'error') banner.innerHTML = `<div class="banner error">⚠ ${esc(m.error || 'Что-то пошло не так')}</div>`;
     else if (m.status === 'processing') banner.innerHTML = `<div class="banner info"><span class="spinner"></span>Встреча завершена. Дораспознаю последние реплики и пишу протокол…</div>`;
     else banner.innerHTML = '';
+    if (m.incomplete) banner.innerHTML += `<div class="banner error">⚠ Расшифровка неполная: не обработано реплик — ${(m.failures || []).length}. Аудио сохранено; протокол может пропускать детали.</div>`;
   }
 
   exportMenu(host) {

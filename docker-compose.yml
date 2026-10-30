@@ -25,6 +25,10 @@ services:
     environment:
       VM_WHISPER_URL: http://whisper:8178
       VM_LLM_URL: http://llm:8179
+      VM_ALLOWED_HOSTS: ${VM_ALLOWED_HOSTS:-meet.ffmuc.net,meet.jit.si}
+      VM_RESOURCE_HOSTS: ${VM_RESOURCE_HOSTS:-web-cdn.jitsi.net}
+      VM_MAX_MEETINGS: ${VM_MAX_MEETINGS:-2}
+      VM_MAX_PENDING: ${VM_MAX_PENDING:-96}
       VM_BOT_NAME: ${VM_BOT_NAME:-VoiceMind · протокол}
       VM_PASSWORD: ${VM_PASSWORD:?задайте VM_PASSWORD в .env — пароль на веб-интерфейс}
     volumes: ["./models:/models:ro", "./data:/data"]

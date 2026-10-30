@@ -121,7 +121,7 @@ class NotesWriter:
             r.raise_for_status()
             return len(r.json()["tokens"])
         except Exception:
-            return len(text) // 3
+            return len(text.encode("utf-8"))
 
     async def _ask(self, system: str, user: str, max_tokens: int = 2500) -> dict:
         body = {
@@ -148,35 +148,60 @@ class NotesWriter:
                 body["cache_prompt"] = False
         raise RuntimeError("unreachable")
 
+    async def _groups(self, system: str, prefix: str, items: list[str], limit: int) -> list[list[str]]:
+        """Every request is measured including headers; split even a single long monologue."""
+        if await self._tokens(system + prefix) >= limit:
+            raise ValueError("Список участников или заголовок превышает контекст модели")
+        groups: list[list[str]] = []
+        current: list[str] = []
+        remaining = list(items)
+        while remaining:
+            item = remaining.pop(0)
+            if await self._tokens(system + prefix + "\n".join(current + [item])) <= limit:
+                current.append(item)
+                continue
+            if current:
+                groups.append(current)
+                current = []
+                remaining.insert(0, item)
+                continue
+            lo, hi = 0, len(item)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if await self._tokens(system + prefix + item[:mid]) <= limit:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo == 0:
+                raise ValueError("Контекст модели слишком мал")
+            groups.append([item[:lo]])
+            if lo < len(item):
+                remaining.insert(0, item[lo:])
+        if current:
+            groups.append(current)
+        return groups or [[]]
+
     async def write(self, *, title: str, date: dt.datetime, participants: list[str],
                     lines: list[str], chat: list[str]) -> dict:
         head = (f"Встреча: {title or 'без названия'}\n"
                 f"Дата: {_ru_date(date)}\n"
                 f"Участники: {', '.join(participants) or 'неизвестно'}\n")
-        chat_block = ("\nСообщения в чате встречи:\n" + "\n".join(chat) + "\n") if chat else ""
-        budget = self.ctx_tokens - 3500 - await self._tokens(RULES + head + chat_block)
-
-        chunks: list[list[str]] = [[]]
-        size = 0
-        for line in lines:
-            n = await self._tokens(line) if len(line) > 400 else len(line) // 3 + 1
-            if chunks[-1] and size + n > min(budget, 14000):
-                chunks.append([])
-                size = 0
-            chunks[-1].append(line)
-            size += n
-
-        if len(chunks) == 1:
-            notes = await self._ask(RULES, head + chat_block + "\nРасшифровка:\n" + "\n".join(chunks[0]))
-        else:
-            drafts = []
-            for i, ch in enumerate(chunks, 1):
-                log.info("протокол: часть %d из %d", i, len(chunks))
-                d = await self._ask(RULES, head + f"\nЧасть {i} из {len(chunks)}.\nРасшифровка:\n" + "\n".join(ch))
-                drafts.append(json.dumps(d, ensure_ascii=False))
-            notes = await self._ask(MERGE_RULES, head + chat_block + "\n\n".join(
-                f"Черновик части {i}:\n{d}" for i, d in enumerate(drafts, 1)))
-        return polish(notes, participants, date)
+        output = min(1800, max(256, self.ctx_tokens // 5))
+        # Reserve response tokens plus chat-template overhead. Chat is chunked with speech.
+        limit = self.ctx_tokens - output - 512
+        prefix = head + "\nРасшифровка и сообщения участников:\n"
+        chunks = await self._groups(RULES, prefix, lines + ["Чат: " + c for c in chat], limit)
+        drafts = [await self._ask(RULES, prefix + "\n".join(ch), output) for ch in chunks]
+        for level in range(12):
+            if len(drafts) == 1:
+                return polish(drafts[0], participants, date)
+            groups = await self._groups(MERGE_RULES, head,
+                [json.dumps(d, ensure_ascii=False) for d in drafts], limit)
+            merged = [await self._ask(MERGE_RULES, head + "\n".join(g), output) for g in groups]
+            if len(merged) >= len(drafts):
+                raise ValueError("Не удалось свести протокол в контекст модели. Увеличьте VM_LLM_CTX.")
+            drafts = merged
+        raise ValueError("Слишком много частей протокола")
 
 
 # --- доводка ответа модели ------------------------------------------------------

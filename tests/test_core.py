@@ -31,7 +31,7 @@ def test_resolve_due(said, expected):
 
 
 def test_normalize_url():
-    assert normalize_url("meet.example.ru/planerka?x=1#frag") == "https://meet.example.ru/planerka"
+    assert normalize_url("meet.example.ru/planerka?x=1#frag") == "https://meet.example.ru/planerka?x=1"
     assert normalize_url(" https://meet.example.ru/team/room ") == "https://meet.example.ru/team/room"
     with pytest.raises(ValueError):
         normalize_url("https://meet.example.ru/")

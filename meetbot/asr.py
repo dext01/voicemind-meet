@@ -19,6 +19,14 @@ import httpx
 import numpy as np
 
 from .vad import SR
+from .config import settings
+
+
+@dataclass(frozen=True)
+class AsrResult:
+    text: str = ""
+    error: str = ""
+
 
 log = logging.getLogger("meetbot.asr")
 
@@ -26,7 +34,7 @@ log = logging.getLogger("meetbot.asr")
 _HALLUCINATIONS = re.compile(
     r"субтитр|продолжение следует|спасибо за (просмотр|внимание)\W*$|подписывайтесь|"
     r"ставьте лайк|dimatorzok|редактор субтитров|корректор [А-ЯЁ]\.|amara\.org|"
-    r"^\W*(угу|ага|м+|э+)\W*$",
+    r"^\W*(м+|э+)\W*$",
     re.IGNORECASE,
 )
 
@@ -39,7 +47,7 @@ class _Job:
     pcm: np.ndarray = field(compare=False)
     prompt: str = field(compare=False)
     final: bool = field(compare=False)
-    done: Callable[[str], Awaitable[None]] = field(compare=False)
+    done: Callable[[AsrResult], Awaitable[None]] = field(compare=False)
 
 
 def _wav(pcm: np.ndarray) -> bytes:
@@ -65,7 +73,7 @@ class Transcriber:
         self.language = language
         self.beam_size = beam_size
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0))
-        self._finals: asyncio.PriorityQueue[_Job] = asyncio.PriorityQueue()
+        self._finals: asyncio.PriorityQueue[_Job] = asyncio.PriorityQueue(maxsize=settings.max_pending)
         self._partials: dict[str, _Job] = {}
         self._wake = asyncio.Event()
         self._seq = 0
@@ -90,17 +98,20 @@ class Transcriber:
             return False
 
     def submit(self, key: str, pcm: np.ndarray, prompt: str, final: bool,
-               done: Callable[[str], Awaitable[None]]) -> None:
+               done: Callable[[AsrResult], Awaitable[None]]) -> bool:
         """key — «встреча:участник»; done(text) вызывается с результатом."""
         self._seq += 1
         job = _Job(0 if final else 1, self._seq, key, pcm, prompt, final, done)
         if final:
             # Законченная реплика делает промежуточную того же человека ненужной.
             self._partials.pop(key, None)
+            if self._finals.full():
+                return False
             self._finals.put_nowait(job)
         else:
             self._partials[key] = job
         self._wake.set()
+        return True
 
     def pending(self) -> int:
         return self._finals.qsize()
@@ -119,12 +130,12 @@ class Transcriber:
         while True:
             job = await self._next()
             try:
-                text = await self.transcribe(job.pcm, job.prompt, job.final)
+                result = AsrResult(text=await self.transcribe(job.pcm, job.prompt, job.final))
             except Exception:
                 log.exception("распознавание не удалось")
-                text = ""
+                result = AsrResult(error="Не удалось распознать реплику. Аудио сохранено.")
             try:
-                await job.done(text)
+                await job.done(result)
             except Exception:
                 log.exception("обработчик результата упал")
 

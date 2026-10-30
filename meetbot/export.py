@@ -40,6 +40,8 @@ def _merged(m: dict) -> list[tuple[float, str, str]]:
 def to_markdown(m: dict) -> str:
     n = m.get("notes") or {}
     lines = [f"# {m['title']}", "", f"*{_when(m)}*  ", f"**Участники:** {', '.join(_speakers(m))}", ""]
+    if m.get("incomplete"):
+        lines += ["> ⚠ Расшифровка неполная: часть реплик не обработана. Сверьте протокол с аудио.", ""]
     if n:
         if n.get("summary"):
             lines += ["## Кратко", "", n["summary"], ""]
@@ -113,6 +115,8 @@ def to_docx(m: dict) -> bytes:
     p.add_run("Участники: ").bold = True
     p.add_run(", ".join(_speakers(m)))
 
+    if m.get("incomplete"):
+        doc.add_paragraph("⚠ Расшифровка неполная: часть реплик не обработана. Сверьте протокол с аудио.")
     if n.get("summary"):
         doc.add_heading("Кратко", level=1)
         doc.add_paragraph(n["summary"])

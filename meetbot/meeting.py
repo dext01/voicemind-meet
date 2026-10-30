@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from .asr import Transcriber
+from .asr import Transcriber, AsrResult
 from .bot import Browsers, JitsiBot, JoinError
 from .config import settings
 from .notes import NotesWriter, transcript_lines
@@ -97,21 +97,34 @@ class _Track:
                 m.emit({"type": "partial", "id": self.pid, "start": u.start, "text": ""})
                 return
             m.pending += 1
+            m._drained.clear()
         else:
             self.open_start = u.start
         start, end, final = u.start, u.end, u.final
 
-        async def done(text: str) -> None:
+        async def done(result: AsrResult) -> None:
+            if m.deleted:
+                return
             if final:
                 m.pending -= 1
-                m.add_segment(self.pid, start, end, text)
-                if text:
-                    self.last_text = text
-            elif self.open_start == start and text:
-                m.emit({"type": "partial", "id": self.pid, "start": start, "text": text})
+                if result.error:
+                    m.failed_utterance(self.pid, start, end, result.error)
+                else:
+                    m.add_segment(self.pid, start, end, result.text)
+                    if result.text:
+                        self.last_text = result.text
+                if m.pending == 0:
+                    m._drained.set()
+            elif self.open_start == start and result.text:
+                m.emit({"type": "partial", "id": self.pid, "start": start, "text": result.text})
 
         if final or settings.live_partials:
-            m.asr.submit(f"{m.id}:{self.pid}", u.pcm, m.prompt(self), final, done)
+            accepted = m.asr.submit(f"{m.id}:{self.pid}", u.pcm, m.prompt(self), final, done)
+            if final and not accepted:
+                m.pending -= 1
+                m.failed_utterance(self.pid, start, end, "Очередь переполнена. Аудио сохранено.")
+                if m.pending == 0:
+                    m._drained.set()
 
 
 class Meeting:
@@ -139,6 +152,10 @@ class Meeting:
         self.notes_at: float | None = None
         self.pending = 0                 # реплик в очереди распознавания
         self.latencies: list[float] = []
+        self.failures: list[dict] = []
+        self.deleted = False
+        self._drained = asyncio.Event()
+        self._drained.set()
         self.subscribers: set[asyncio.Queue] = set()
         self._tracks: dict[str, _Track] = {}
         self._bot: JitsiBot | None = None
@@ -182,6 +199,7 @@ class Meeting:
             "transcript": sorted(self.segments, key=lambda s: s["start"]), "chat": self.chat,
             "notes": self.notes, "notes_status": self.notes_status, "notes_error": self.notes_error,
             "notes_at": self.notes_at, "pending": self.pending, "now": round(self.now(), 2),
+            "failures": self.failures, "incomplete": bool(self.failures),
         }
 
     def names(self) -> dict[str, str]:
@@ -246,6 +264,12 @@ class Meeting:
             head += "."
         prev = track.last_text[-160:]
         return (head + " " + prev).strip()[:600]
+
+    def failed_utterance(self, pid: str, start: float, end: float, error: str) -> None:
+        self.emit({"type": "partial", "id": pid, "start": start, "text": ""})
+        self.failures.append({"speaker_id": pid, "start": start, "end": end, "error": error})
+        self.emit({"type": "failure", "failure": self.failures[-1], "pending": self.pending})
+        self.save_soon()
 
     def add_segment(self, pid: str, start: float, end: float, text: str) -> None:
         if not text:
@@ -320,6 +344,9 @@ class Meeting:
             await self._bot.leave()
             self._set_status("error", f"Не удалось подключиться: {e}")
             return
+        if self.status != "joining" or self.deleted:
+            await self._bot.leave()
+            return
         self.started_at = time.time()
         for r in roster:
             self.participant(r["id"], r.get("name", ""))
@@ -354,10 +381,7 @@ class Meeting:
         for p in self.participants.values():
             p.speaking = False
         # Ждём хвост распознавания: последние реплики ещё в очереди.
-        for _ in range(600):
-            if self.pending <= 0:
-                break
-            await asyncio.sleep(0.2)
+        await self._drained.wait()
         if self.segments:
             await self.make_notes()
         self._set_status("done")
@@ -388,6 +412,7 @@ class Meeting:
                 return
             notes["generated_in"] = round(time.time() - t0, 1)
             notes["based_on_segments"] = len(self.segments)
+            notes["incomplete"] = bool(self.failures)
             self.notes = notes
             self.notes_status = "ready"
             self.notes_at = time.time()
@@ -404,15 +429,33 @@ class Meeting:
         d.pop("pending", None)
         return d
 
+    async def finish_tasks(self) -> None:
+        tasks = [t for t in self._tasks if t is not asyncio.current_task()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def dispose(self) -> None:
+        self.deleted = True
+        if self._save_handle:
+            self._save_handle.cancel()
+            self._save_handle = None
+        tasks = [t for t in self._tasks if t is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def save(self) -> None:
         self._save_handle = None
+        if self.deleted:
+            return
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.dir / "meeting.json.tmp"
         tmp.write_text(json.dumps(self.to_json(), ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.dir / "meeting.json")
 
     def save_soon(self, delay: float = 2.0) -> None:
-        if self._save_handle is None:
+        if not self.deleted and self._save_handle is None:
             self._save_handle = asyncio.get_running_loop().call_later(delay, self.save)
 
     def _load(self, d: dict) -> None:
@@ -432,6 +475,7 @@ class Meeting:
                 False, p.get("talk_time", 0.0), p.get("utterances", 0))
         self.segments = d.get("transcript", [])
         self.chat = d.get("chat", [])
+        self.failures = d.get("failures", [])
         self.notes = d.get("notes")
         self.notes_status = "ready" if self.notes else "none"
         self.notes_at = d.get("notes_at")

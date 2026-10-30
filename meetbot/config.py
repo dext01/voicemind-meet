@@ -36,6 +36,14 @@ class Settings:
     # Пароль на веб-интерфейс (логин любой). Пусто — без пароля, только для локальной машины.
     password: str = _env("PASSWORD", "")
 
+    # Явно перечисляйте доверенные серверы, в том числе внутренний Jitsi компании.
+    allowed_hosts: tuple[str, ...] = field(default_factory=lambda: tuple(
+        h.strip().lower() for h in _env("ALLOWED_HOSTS", "meet.ffmuc.net,meet.jit.si").split(",") if h.strip()))
+    resource_hosts: tuple[str, ...] = field(default_factory=lambda: tuple(
+        h.strip().lower() for h in _env("RESOURCE_HOSTS", "web-cdn.jitsi.net").split(",") if h.strip()))
+    max_meetings: int = int(_env("MAX_MEETINGS", "2"))
+    max_pending: int = int(_env("MAX_PENDING", "96"))
+
     # Распознавание
     language: str = _env("LANGUAGE", "ru")
     beam_size: int = int(_env("BEAM_SIZE", "5"))
@@ -44,6 +52,10 @@ class Settings:
 
     # Протокол
     llm_ctx_tokens: int = int(_env("LLM_CTX", "32768"))
+
+    def __post_init__(self):
+        if self.max_meetings < 1 or self.max_pending < 1 or not self.allowed_hosts:
+            raise ValueError("VM_MAX_MEETINGS, VM_MAX_PENDING и VM_ALLOWED_HOSTS должны быть заданы корректно")
 
     @property
     def vad_model(self) -> Path:
