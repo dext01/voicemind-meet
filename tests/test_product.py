@@ -246,3 +246,15 @@ def test_upload_receive_timeout_is_clear_408():
             async for _ in server._upload_stream(Slow(),timeout=.001):pass
         assert error.value.status_code==408
     asyncio.run(run())
+
+
+def test_uploaded_duration_is_media_time_not_processing_time(tmp_path):
+    import time
+    async def run():
+        m=Meeting('duration','','','',asr=None,notes=None,browsers=None)
+        m.dir=tmp_path/'m';m.source={'kind':'upload','duration':3600}
+        m.started_at=time.time()-2;m.ended_at=time.time()
+        m.add_segment('recording',3590,3595,'Конец часовой записи')
+        assert m.duration()==3600 and m.latencies==[]
+        await m.dispose()
+    asyncio.run(run())

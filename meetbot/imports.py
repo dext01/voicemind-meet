@@ -59,7 +59,7 @@ async def process_recording(m):
         m.source['stage'] = 'decoding'; m.save()
         duration = await normalize(raw, target, settings.max_meeting_seconds)
         m.started_at = m.started_at or m.created_at
-        m.ended_at = m.started_at + duration
+        m.ended_at = time.time()
         m.source.update(stage='transcribing', duration=duration, progress=0)
         m.participant('recording', 'Запись')
         m.save()
@@ -82,7 +82,7 @@ async def process_recording(m):
         await m._drained.wait()
         m.source.update(stage='notes', progress=1); m.save()
         if m.segments: await m.make_notes()
-        m.source['stage'] = 'done'; m._set_status('done'); m.save()
+        m.source['stage'] = 'done'; m.ended_at = time.time(); m._set_status('done'); m.save()
     except asyncio.CancelledError:
         m.mark_interrupted('Обработка записи прервана. Сохранённое аудио можно обработать повторно.')
         raise

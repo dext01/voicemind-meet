@@ -149,6 +149,7 @@ class Meeting:
         return time.time() - self.started_at if self.started_at else 0.0
 
     def duration(self) -> float:
+        if self.source.get("kind") == "upload": return float(self.source.get("duration", 0))
         if not self.started_at:
             return 0.0
         return (self.ended_at or time.time()) - self.started_at
@@ -376,7 +377,7 @@ class Meeting:
         self.segments.append(seg)
         self.revision += 1
         lag = self.now() - end
-        self.latencies.append(lag)
+        if self.source.get("kind") != "upload": self.latencies.append(lag)
         log.info("реплика %s %.1f–%.1f с, текст через %.2f с после конца фразы", p.name, start, end, lag)
         self.emit({"type": "segment", "segment": seg, "participant": p.public(), "pending": self.pending})
         self.save_soon()
