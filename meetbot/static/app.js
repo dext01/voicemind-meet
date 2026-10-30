@@ -21,10 +21,13 @@ const minutes = (s) => {
 };
 const dateStr = (ts) => new Date(ts * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 const plural = (n, a, b, c) => { const m10 = n % 10, m100 = n % 100; return m10 === 1 && m100 !== 11 ? a : m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? b : c; };
+let session = {role:'editor', workspace:'Рабочее пространство'};
+const readOnly = () => session.role === 'viewer';
 const STATUS = { joining: 'Подключается', live: 'Идёт запись', processing: 'Пишу протокол', done: 'Готово', error: 'Ошибка', reconnecting: 'Переподключается', interrupted: 'Прервано' };
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  if (r.status === 401) { location.replace('/login'); throw new Error('Войдите в рабочее пространство'); }
   if (!r.ok) {
     let msg = 'Ошибка ' + r.status;
     try { const j = await r.json(); msg = typeof j.detail === 'string' ? j.detail : (j.detail?.[0]?.msg || msg); } catch (e) {}
@@ -61,7 +64,7 @@ let view = null;
 function route() {
   if (view && view.destroy) view.destroy();
   const m = location.pathname.match(/^\/m\/([\w-]+)/);
-  view = m ? new MeetingView(m[1]) : new HomeView();
+  view = location.pathname === '/settings' ? new SystemView() : m ? new MeetingView(m[1]) : new HomeView();
 }
 function go(path) { history.pushState(null, '', path); route(); window.scrollTo(0, 0); }
 window.addEventListener('popstate', route);
@@ -76,7 +79,17 @@ class HomeView {
     const app = $('#app');
     app.replaceChildren($('#t-home').content.cloneNode(true));
     document.title = 'VoiceMind Meet';
+    $('#workspace-name').textContent = session.workspace;
+    $('#viewer-notice').hidden = !readOnly();
+    $('#source-modes').hidden = readOnly();
     const form = $('#join-form');
+    if(readOnly()) form.hidden=true;
+    for(const b of document.querySelectorAll('[data-mode]')) b.onclick=()=>{
+      const upload=b.dataset.mode==='upload';form.hidden=upload;$('#upload-section').hidden=!upload;
+      for(const x of document.querySelectorAll('[data-mode]'))x.classList.toggle('active',x===b);
+    };
+    $('#upload-form').onsubmit=e=>this.upload(e);
+    $('#cancel-upload').onclick=()=>this.uploadRequest?.abort();
     try { const last = localStorage.getItem('vm-last-host'); if (last) $('#url').placeholder = last + '/planerka'; } catch (e) {}
     form.addEventListener('submit', (e) => this.submit(e));
     this.query = '';
@@ -84,7 +97,19 @@ class HomeView {
     this.load();
     this.timer = setInterval(() => this.load(), 5000);
   }
-  destroy() { clearInterval(this.timer); clearTimeout(this.searchTimer); }
+  destroy() { this.destroyed=true;this.uploadRequest?.abort();clearInterval(this.timer); clearTimeout(this.searchTimer); }
+  upload(e) {
+    e.preventDefault();const form=e.target,file=form.elements.recording.files[0],error=$('#upload-error'),progress=$('#upload-progress'),button=form.querySelector('[type=submit]'),cancel=$('#cancel-upload');
+    if(!file)return;
+    error.hidden=true;button.disabled=true;cancel.hidden=false;progress.hidden=false;progress.value=0;
+    const xhr=this.uploadRequest=new XMLHttpRequest();
+    xhr.open('POST','/api/import?filename='+encodeURIComponent(file.name)+'&title='+encodeURIComponent(form.elements.title.value));
+    xhr.setRequestHeader('Content-Type','application/octet-stream');
+    xhr.upload.onprogress=e=>{if(e.lengthComputable)progress.value=e.loaded/e.total*100;};
+    const done=msg=>{if(this.destroyed)return;button.disabled=false;cancel.hidden=true;error.textContent=msg;error.hidden=!msg;};
+    xhr.onload=()=>{let data={};try{data=JSON.parse(xhr.responseText);}catch(e){}if(xhr.status===202){this.uploadRequest=null;go('/m/'+data.id);}else done(typeof data.detail==='string'?data.detail:'Не удалось загрузить запись ('+xhr.status+')');};
+    xhr.onerror=()=>done('Связь прервалась. Повторите загрузку');xhr.onabort=()=>done('Загрузка отменена');xhr.send(file);
+  }
   async submit(e) {
     e.preventDefault();
     const f = e.target, err = $('#join-error'), btn = f.querySelector('button[type=submit]');
@@ -104,9 +129,9 @@ class HomeView {
     let list;
     try { list = await api('/api/meetings?q=' + encodeURIComponent(this.query || '')); } catch (e) { return; }
     const box = $('#meetings');
-    if (!box) return;
+    if (!box || this.destroyed) return;
     if (!list.length) {
-      box.innerHTML = '<div class="empty">Встреч пока нет. Вставьте ссылку на созвон — бот подключится и начнёт расшифровку.</div>';
+      box.innerHTML = `<div class="empty">${this.query ? 'Ничего не найдено. Попробуйте другое слово или имя.' : 'Здесь появятся ваши встречи. Подключите бота или загрузите первую запись.'}</div>`;
       return;
     }
     box.innerHTML = list.map((m) => `
@@ -115,7 +140,7 @@ class HomeView {
         <h3>${esc(m.title)}</h3>
         <div class="mcard-bottom">
           <div class="stack">${m.participants.slice(0, 6).map((n, i) => avatar({ name: n, color: i })).join('')}</div>
-          <span class="meta">${m.duration ? minutes(m.duration) : ''}${m.has_notes ? ' · протокол' : ''}</span>
+          <span class="meta">${m.duration ? minutes(m.duration) : ''}${m.has_notes ? (m.review_status==='approved'?' · проверен':' · черновик') : ''}</span>
         </div>
       </a>`).join('');
   }
@@ -139,6 +164,7 @@ class MeetingView {
       if (this.stick) $('#jump').hidden = true;
     });
     $('#jump').addEventListener('click', () => { this.stick = true; tr.scrollTop = tr.scrollHeight; $('#jump').hidden = true; });
+    $('#transcript-search').oninput=()=>this.renderTranscript();
     this.connect();
     this.clock = setInterval(() => this.renderMeta(), 1000);
   }
@@ -208,6 +234,7 @@ class MeetingView {
       case 'failure':
         m.failures = [...(m.failures || []), ev.failure]; m.incomplete = true;
         m.pending = ev.pending; this.renderHead(); return;
+      case 'import_progress': m.source=ev.source;m.pending=ev.pending;this.renderHead();return;
       case 'joining_phase':
         m.join_phase = ev.phase; this.renderHead(); return;
       case 'segment_update': {
@@ -263,7 +290,8 @@ class MeetingView {
     const bits = [`<span class="chip ${m.status}">${STATUS[m.status] || m.status}${m.status === 'live' ? ' · ' + mmss(this.elapsed()) : ''}</span>`];
     bits.push(`<span>${dateStr(m.started_at || m.created_at)}</span>`);
     if (m.status !== 'live' && m.started_at) bits.push(`<span>${minutes(this.elapsed())}</span>`);
-    bits.push(`<a href="${esc(m.url)}" target="_blank" rel="noopener" class="muted">${esc(m.url.replace(/^https:\/\//, ''))}</a>`);
+    if(m.source?.kind==='upload')bits.push(`<span>Загруженная запись · ${esc(m.source.name)}</span>`);
+    else bits.push(`<a href="${esc(m.url)}" target="_blank" rel="noopener" class="muted">${esc(m.url.replace(/^https:\/\//, ''))}</a>`);
     $('#mt-meta').innerHTML = bits.join('');
   }
 
@@ -278,9 +306,9 @@ class MeetingView {
       acts.push(`<button class="btn" id="a-notes" ${m.notes_status === 'working' ? 'disabled' : ''}>${icon('spark')}${m.notes ? 'Обновить протокол' : 'Сделать протокол'}</button>`);
     }
     if (m.transcript.length) acts.push(`<div class="menu"><button class="btn primary" id="a-export">${icon('down')}Скачать</button></div>`);
-    if (['done', 'error', 'interrupted'].includes(m.status) && (m.failures?.length || m.status === 'interrupted')) acts.push('<button class="btn" id="a-retry">Дораспознать сохранённый звук</button>');
+    if (['done', 'error', 'interrupted'].includes(m.status) && (m.failures?.length || m.status === 'interrupted' || (m.source?.kind==='upload' && m.status==='error'))) acts.push('<button class="btn" id="a-retry">Дораспознать сохранённый звук</button>');
     if (['done', 'error', 'interrupted'].includes(m.status)) acts.push(`<button class="btn ghost" id="a-del" title="Удалить встречу">${icon('trash')}</button>`);
-    $('#mt-actions').innerHTML = acts.join('');
+    $('#mt-actions').innerHTML = readOnly() ? acts.filter(x=>x.includes('a-export')).join('') : acts.join('');
     $('#a-retry')?.addEventListener('click', async e => {
       e.currentTarget.disabled = true;
       try { await api(`/api/meetings/${this.id}/retry-asr`, { method: 'POST' }); await this.resync(); }
@@ -304,6 +332,7 @@ class MeetingView {
     else if (m.status === 'reconnecting') banner.innerHTML = '<div class="banner info">Восстанавливаю соединение. Пропуск звука будет отмечен в протоколе.</div>';
     else if (m.status === 'interrupted') banner.innerHTML = `<div class="banner error">${esc(m.error || 'Запись была прервана. Сохранённые реплики можно восстановить.')}</div>`;
     else if (m.status === 'error') banner.innerHTML = `<div class="banner error">⚠ ${esc(m.error || 'Что-то пошло не так')}</div>`;
+    else if(m.status==='processing' && m.source?.kind==='upload') banner.innerHTML = `<div class="banner info"><span class="spinner"></span>${esc(({queued:'Запись сохранена. Готовлю обработку…',decoding:'Подготавливаю аудиодорожку…',transcribing:'Распознаю запись',notes:'Проверяю протокол по расшифровке…'})[m.source.stage] || 'Обрабатываю запись…')}${m.source.stage==='transcribing'?' · '+Math.round((m.source.progress||0)*100)+'% аудио':''}</div>`;
     else if (m.status === 'processing') banner.innerHTML = `<div class="banner info"><span class="spinner"></span>Встреча завершена. Дораспознаю последние реплики и пишу протокол…</div>`;
     else banner.innerHTML = '';
     if (m.incomplete) banner.innerHTML += `<div class="banner error">⚠ Расшифровка неполная: не обработано реплик — ${(m.failures || []).length}, разрывов записи — ${(m.incidents || []).length}. Аудио сохранено; протокол может пропускать детали.</div>`;
@@ -365,11 +394,13 @@ class MeetingView {
     const byId = Object.fromEntries(m.participants.map((p) => [p.id, p]));
     const items = [...m.transcript].sort((a, b) => a.start - b.start).map((s) => ({ ...s, partial: false }));
     for (const [id, p] of this.partials) items.push({ speaker_id: id, start: p.start, text: p.text, partial: true });
+    const term=($('#transcript-search').value||'').trim().toLocaleLowerCase('ru');
+    if(term){for(let i=items.length-1;i>=0;i--)if(!((items[i].text||'')+' '+(byId[items[i].speaker_id]?.name||'')).toLocaleLowerCase('ru').includes(term))items.splice(i,1);}
     items.sort((a, b) => a.start - b.start);
     $('#seg-count').textContent = m.transcript.length || '';
 
     if (!items.length) {
-      tr.innerHTML = m.status === 'live'
+      tr.innerHTML = term ? '<div class="placeholder">Совпадений нет. Попробуйте другое слово.</div>' : m.status === 'live'
         ? '<div class="placeholder"><div class="big">🎙</div>Бот в комнате и слушает. Текст появится, как только кто-нибудь заговорит.</div>'
         : m.status === 'joining' ? '<div class="placeholder"><div class="big">⏳</div>Подключаюсь…</div>'
         : '<div class="placeholder">Расшифровки нет.</div>';
@@ -411,7 +442,7 @@ class MeetingView {
   editSegment(id) {
     const seg = this.m.transcript.find(s => s.id === id); if (!seg) return;
     this.editor = editDialog('Исправить реплику', `<label>${esc(seg.speaker)} · ${mmss(seg.start)}<textarea name="text" rows="5" maxlength="4000" required>${esc(seg.text)}</textarea></label>`, async form => {
-      await api(`/api/meetings/${this.id}/segments/${id}`, {method:'PUT',body:JSON.stringify({text:form.elements.text.value})});
+      await api(`/api/meetings/${this.id}/segments/${id}`, {method:'PUT',body:JSON.stringify({text:form.elements.text.value,base_text:seg.text})});
       await this.resync();
     });
   }
@@ -512,7 +543,30 @@ function icon(name) {
   return `<svg viewBox="0 0 24 24" fill="${fill}" stroke="currentColor" stroke-width="${fill === 'none' ? 1.8 : 0}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
 }
 
-route();
+class SystemView {
+  constructor(){this.load();this.timer=setInterval(()=>this.load(),30000);}
+  destroy(){this.destroyed=true;clearInterval(this.timer);}
+  async load(){
+    const app=$('#app');
+    if(readOnly()){app.innerHTML='<p>Страница доступна редактору.</p>';return;}
+    try{
+      const r=await api('/api/admin/readiness');if(this.destroyed)return;
+      app.innerHTML=`<a href="/" data-link class="back">← Рабочее пространство</a><section class="system-head"><span class="eyebrow">Эксплуатация</span><h1>Всё под контролем.</h1><p class="lead">Проверьте готовность компонентов перед встречей и сохранность данных после неё.</p></section><div class="system-grid"><section class="system-card"><h2>Готовность системы</h2><ul class="check-list">${r.checks.map(c=>`<li><span class="check-state ${c.ok?'good':'warning'}">${c.ok?'✓':'!'}</span>${esc(c.name)}<span class="muted">${c.ok?'Готово':'Требует внимания'}</span></li>`).join('')}</ul><p class="muted">${esc(r.notice)}</p></section><section class="system-card"><h2>Рабочий контур</h2><dl><dt>Созвонов одновременно</dt><dd>${r.limits.meetings}</dd><dt>Максимум минут</dt><dd>${r.limits.minutes}</dd><dt>Загрузка до</dt><dd>${r.limits.upload_mb} МБ</dd><dt>Аудио хранится</dt><dd>${r.limits.audio_days} дней</dd><dt>Встречи хранятся</dt><dd>${r.limits.meeting_days} дней</dd><dt>Доступ для просмотра</dt><dd>${r.viewer_enabled?'Включён':'Не настроен'}</dd><dt>Свободно</dt><dd>${r.health.disk_free_gb??'—'} ГБ</dd><dt>Jitsi</dt><dd>${r.allowed_hosts.map(esc).join(', ')}</dd></dl><p class="muted">Параметры изменяет администратор установки. Отдельный контур обслуживает одну компанию.</p></section><section class="system-card"><h2>Резервирование и поддержка</h2><p>Последняя копия: ${r.health.backup_age_hours===null?'ещё не создана':r.health.backup_age_hours+' ч назад'}. Ключ храните отдельно от архива.</p><button class="btn primary" id="backup-now">Создать копию</button><a class="btn" href="/api/admin/diagnostics" download>Скачать диагностику</a><p class="muted">Диагностика не содержит расшифровок, аудио, паролей и имён встреч.</p><p id="system-result" role="status"></p></section></div>`;
+      $('#backup-now').onclick=async e=>{e.currentTarget.disabled=true;try{const b=await api('/api/admin/backup',{method:'POST'});$('#system-result').textContent='Копия создана: '+b.file;}catch(ex){$('#system-result').textContent=ex.message;}finally{const b=$('#backup-now');if(b)b.disabled=false;}};
+    }catch(ex){if(!this.destroyed)app.innerHTML=`<p class="banner error">${esc(ex.message)}</p>`;}
+  }
+}
+
+async function bootstrap(){
+  try{session=await api('/api/session');$('#settings-link').hidden=readOnly();route();}catch(e){}
+}
+new MutationObserver(()=>{
+  if(!readOnly())return;
+  for(const el of document.querySelectorAll('[data-edit],#edit-notes,#approve-notes'))el.hidden=true;
+  for(const el of document.querySelectorAll('[data-rename],[data-task]'))el.disabled=true;
+}).observe($('#app'),{childList:true,subtree:true});
+$('#logout-button').onclick=async()=>{try{await api('/api/logout',{method:'POST'});}finally{location.replace('/login');}};
+bootstrap();
 
 function editDialog(title, body, save) {
   const dialog = document.createElement('dialog'); dialog.className='editor';

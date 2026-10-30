@@ -297,9 +297,11 @@ async def apply_retention(meetings: dict, now: float | None = None) -> tuple[int
             shutil.rmtree(m.dir, ignore_errors=True)
             gone += 1
             continue
-        if s.audio_retention_days > 0 and age > s.audio_retention_days and (m.dir / "audio").exists():
+        if s.audio_retention_days > 0 and age > s.audio_retention_days:
+            present = (m.dir / "audio").exists() or (m.dir / "source.input").exists()
             shutil.rmtree(m.dir / "audio", ignore_errors=True)
-            audio += 1
+            (m.dir / "source.input").unlink(missing_ok=True)
+            if present: audio += 1
     if gone or audio:
         log.info("срок хранения: удалено встреч %d, папок со звуком %d", gone, audio)
     return gone, audio

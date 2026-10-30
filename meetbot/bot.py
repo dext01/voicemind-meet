@@ -211,6 +211,8 @@ class JitsiBot:
 
         res = await page.evaluate("(m) => window.__vm.start(m)", self.join_message)
         # Ноль шкалы времени — момент входа бота, а не первый пришедший звук.
+        log.info("capture started: sample_rate=%s frame=%s", res.get("sample_rate"), res.get("frame"))
+        if res.get("sample_rate", SR) != SR: raise JoinError("Браузер не поддержал частоту захвата 16 кГц")
         self._frame0 = int(res.get("frame") or 0)
         self._watch = asyncio.create_task(self._watchdog())
         return res.get("roster", [])
@@ -262,11 +264,19 @@ class JitsiBot:
     async def _watchdog(self) -> None:
         """Страница могла молча отвалиться (сеть, перезагрузка) — замечаем это."""
         misses = 0
+        stalled = 0
+        previous_frame = None
         while not self.closed.is_set():
             await asyncio.sleep(3)
             try:
-                st = await self._page.evaluate("() => window.__vm && window.__vm.state()")
+                st = await self._page.evaluate("async () => { if (!window.__vm) return null; await window.__vm.ensureRunning(); return window.__vm.state(); }")
                 ok = bool(st and st.get("joined"))
+                frame = st.get("frame") if st else None
+                stalled = stalled + 1 if ok and st.get("tracks") and frame == previous_frame else 0
+                previous_frame = frame
+                if stalled >= 3:
+                    await self._event({"type": "ended", "reason": "capture_stalled"})
+                    return
             except Exception:
                 ok = False
             misses = 0 if ok else misses + 1

@@ -108,7 +108,7 @@
     if (vm.started) return { ok: true, roster: roster() };
     const r = room();
     if (!r) throw new Error('conference not ready');
-    vm.ctx = new AudioContext({ sampleRate: 16000 });
+    vm.ctx = new AudioContext({ sampleRate: 16000, sinkId: { type: 'none' } });
     const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
     try { await vm.ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
     vm.sink = vm.ctx.createGain();
@@ -133,7 +133,11 @@
 
     for (const p of r.getParticipants()) for (const t of p.getTracks()) attach(t);
     if (joinMessage) { try { r.sendTextMessage(joinMessage); } catch (e) {} }
-    return { ok: true, roster: roster(), frame: Math.round(vm.ctx.currentTime * 16000) };
+    return { ok: true, roster: roster(), sample_rate: vm.ctx.sampleRate, frame: Math.round(vm.ctx.currentTime * 16000) };
+  };
+
+  vm.ensureRunning = async () => {
+    if (vm.ctx && vm.ctx.state === 'suspended') await vm.ctx.resume();
   };
 
   vm.state = () => {
@@ -143,6 +147,7 @@
       started: vm.started,
       tracks: vm.nodes.size,
       ctx: vm.ctx ? vm.ctx.state : null,
+      sample_rate: vm.ctx ? vm.ctx.sampleRate : null,
       frame: vm.ctx ? Math.round(vm.ctx.currentTime * 16000) : 0,
       roster: roster(),
     };

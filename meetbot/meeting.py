@@ -13,6 +13,7 @@ import shutil
 import re
 import time
 import wave
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -121,6 +122,7 @@ class Meeting:
         self.failures: list[dict] = []
         self.deleted = False
         self.jobs: list[dict] = []
+        self.source: dict = {"kind": "jitsi"}
         self.incidents: list[dict] = []
         self.revision = 0
         self.join_phase = ""
@@ -153,12 +155,19 @@ class Meeting:
 
     def summary(self) -> dict:
         return {
-            "id": self.id, "url": self.url, "title": self.display_title(), "status": self.status,
+            "id": self.id, "url": self.public_url(), "title": self.display_title(), "status": self.status,
             "created_at": self.created_at, "started_at": self.started_at, "ended_at": self.ended_at,
             "duration": round(self.duration(), 1), "participants": [p.name for p in self.participants.values()],
             "segments": len(self.segments), "has_notes": self.notes is not None,
             "excerpt": ((self.notes or {}).get("summary") or "")[:220], "error": self.error,
+            "source": self.source, "review_status": (self.notes or {}).get("review_status", "none"),
         }
+
+    def public_url(self):
+        parts = urlsplit(self.url)
+        private = {"jwt", "token", "access_token", "password", "secret", "key"}
+        query = urlencode([(k,v) for k,v in parse_qsl(parts.query, keep_blank_values=True) if k.casefold() not in private])
+        return urlunsplit((parts.scheme,parts.netloc,parts.path,query,""))
 
     def display_title(self) -> str:
         if self.title:
@@ -376,7 +385,12 @@ class Meeting:
 
     def _on_audio(self, pid: str, t: float, pcm: np.ndarray) -> None:
         if self.deleted or (self.status not in ("joining", "live", "reconnecting") and not self._accepting_tail): return
-        if not np.isfinite(t) or t < 0 or t > min(self.now() + 30, settings.max_meeting_seconds + 30): return
+        if not np.isfinite(t) or t < 0 or t > min(self.now() + 30, settings.max_meeting_seconds + 30):
+            if not getattr(self, "_clock_warned", False):
+                log.error("capture clock rejected: t=%s wall=%s started=%s", t, self.now(), self.started_at)
+                self._clock_warned = True
+                self.incidents.append({"reason": "Ошибка временной шкалы аудио", "start": self.now(), "end": self.now()})
+            return
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid): return
         if pid not in self.participants and len(self.participants) >= settings.max_participants:
             self._spawn(self.stop(reason="participant_limit")); return
@@ -420,7 +434,7 @@ class Meeting:
             self.join_phase = ev.get("phase", "")
             self.emit(ev)
         elif kind == "ended" and self.status in ("joining", "live", "reconnecting"):
-            if (ev.get("reason") in ("connection", "failed", "crash") or str(ev.get("reason", "")).startswith("failed:")) and self.started_at:
+            if (ev.get("reason") in ("connection", "failed", "crash", "capture_stalled") or str(ev.get("reason", "")).startswith("failed:")) and self.started_at:
                 if self._reconnect_task is None or self._reconnect_task.done():
                     self._reconnect_task = asyncio.create_task(self._reconnect())
                     self._tasks.add(self._reconnect_task)
@@ -602,7 +616,7 @@ class Meeting:
                     pcm = await asyncio.to_thread(read_slice, self.dir / "audio" / f"{pid}.wav", job["start"], job["end"])
                 except (OSError, ValueError) as e:
                     self.failures = [f for f in self.failures if f.get("id") != job["id"]]
-                    self.failed_utterance(pid, job["start"], job["end"], str(e))
+                    self.failed_utterance(pid, job["start"], job["end"], "Сохранённое аудио отсутствует или повреждено. Проверьте срок хранения и резервную копию.")
                     self.failures[-1]["id"] = job["id"]
                     job["status"] = "error"
                     continue
@@ -662,7 +676,7 @@ class Meeting:
 
     def to_json(self) -> dict:
         d = self.full()
-        d.update(glossary=self.glossary, user_title=self.title, title=self.title,
+        d.update(url=self.url, glossary=self.glossary, user_title=self.title, title=self.title,
                  created_at=self.created_at, seq=self._seq)
         d.pop("now", None)
         d.pop("pending", None)
@@ -700,6 +714,7 @@ class Meeting:
             self._save_handle = asyncio.get_running_loop().call_later(delay, self.save)
 
     def _load(self, d: dict) -> None:
+        self.source = d.get("source", {"kind": "jitsi"})
         self.created_at = d.get("created_at", self.created_at)
         self.started_at = d.get("started_at")
         self.ended_at = d.get("ended_at")
@@ -747,4 +762,4 @@ class Meeting:
 
 
 def new_id() -> str:
-    return dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+    return dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(8)

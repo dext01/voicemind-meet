@@ -14,6 +14,8 @@ from typing import Callable
 import numpy as np
 import onnxruntime as ort
 
+ort.disable_telemetry_events()
+
 SR = 16000
 FRAME = 512                      # 32 мс — размер окна Silero для 16 кГц
 FRAME_SEC = FRAME / SR

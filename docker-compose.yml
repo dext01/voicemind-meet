@@ -27,6 +27,7 @@ services:
     healthcheck: {test: ['CMD', 'curl', '-sf', 'http://127.0.0.1:8179/health'], interval: 15s, timeout: 5s, retries: 12, start_period: 120s}
   app:
     <<: *service
+    image: voicemind-meet:local
     build: {context: ., dockerfile: docker/app.Dockerfile}
     read_only: true
     tmpfs: ['/tmp:size=1g,mode=1777']
@@ -40,18 +41,21 @@ services:
       VM_MAX_PENDING: ${VM_MAX_PENDING:-96}
       VM_LIVE_PARTIALS: ${VM_LIVE_PARTIALS:-0}
       VM_BOT_NAME: ${VM_BOT_NAME:-VoiceMind · протокол}
+      VM_VIEWER_PASSWORD: ${VM_VIEWER_PASSWORD:-}
+      VM_DEPLOYMENT_NAME: ${VM_DEPLOYMENT_NAME:-Рабочее пространство}
+      VM_MAX_UPLOAD_BYTES: ${VM_MAX_UPLOAD_BYTES:-536870912}
       VM_PASSWORD: ${VM_PASSWORD:?Run scripts/pilot.py init or set VM_PASSWORD in .env}
       VM_METRICS_TOKEN: ${VM_METRICS_TOKEN:-}
       VM_BACKUP_DIR: /backups
-      VM_BACKUP_KEY_FILE: /run/secrets/backup_key
+      VM_BACKUP_KEY_FILE: /run/voicemind/backup.key
       VM_RETENTION_DAYS: ${VM_RETENTION_DAYS:-30}
       VM_AUDIO_RETENTION_DAYS: ${VM_AUDIO_RETENTION_DAYS:-7}
-    volumes: ['./models:/models:ro', 'meet-data:/data', 'meet-backups:/backups']
-    secrets: [backup_key]
+    volumes: ['./models:/models:ro', 'meet-data:/data', 'meet-backups:/backups', 'private-config:/run/voicemind:ro']
     # Access only from this machine. Remote deployment requires HTTPS reverse proxy.
     ports: ['127.0.0.1:${VM_PORT:-8700}:8700']
     shm_size: 1gb
     depends_on:
+      bootstrap: {condition: service_completed_successfully}
       whisper: {condition: service_healthy}
       llm: {condition: service_healthy}
     healthcheck:
@@ -59,9 +63,24 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
+  bootstrap:
+    image: voicemind-meet:local
+    build: {context: ., dockerfile: docker/app.Dockerfile}
+    user: '0:0'
+    restart: 'no'
+    read_only: true
+    network_mode: none
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    environment: {PYTHONDONTWRITEBYTECODE: '1'}
+    command: [python, -m, meetbot.bootstrap]
+    secrets: [backup_key]
+    volumes: ['meet-data:/data', 'meet-backups:/backups', 'private-config:/run/voicemind']
 volumes:
   meet-data:
   meet-backups:
+  private-config:
 secrets:
   backup_key:
     file: ./.secrets/backup.key

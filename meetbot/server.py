@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request, Query
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -24,7 +24,7 @@ from .config import settings
 from .export import to_docx, to_markdown
 from .meeting import Meeting, new_id
 from .notes import NotesWriter
-from . import ops, security
+from . import ops, security, audit
 
 log = logging.getLogger("meetbot.server")
 STATIC = Path(__file__).parent / "static"
@@ -97,6 +97,8 @@ async def revalidate_static(request, call_next):
     if S.maintenance and request.method in ("POST", "PUT", "PATCH", "DELETE"):
         return JSONResponse({"detail": "Выполняется резервное копирование, повторите через несколько секунд"}, status_code=503)
     resp = await call_next(request)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and resp.status_code < 400 and request.url.path != "/api/session":
+        audit.record(security.auth_user(request), request.method, request.url.path, resp.status_code)
     if request.url.path == "/" or request.url.path.startswith(("/static/", "/m/")):
         resp.headers["Cache-Control"] = "no-cache"
     return resp
@@ -126,6 +128,7 @@ class TitleEdit(BaseModel):
 
 class SegmentEdit(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
+    base_text: str | None = Field(default=None, max_length=4000)
 
 
 class TaskIn(BaseModel):
@@ -158,10 +161,50 @@ class TaskDone(BaseModel):
 
 
 
+class Login(BaseModel):
+    password: str = Field(min_length=1, max_length=500)
+
+
+@app.get("/login")
+async def login_page():
+    return FileResponse(STATIC / "login.html", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/session")
+async def login(body: Login, request: Request):
+    if not security._same_origin(request): raise HTTPException(403, "Запрос с другого сайта отклонён")
+    ip = security.client_ip(request)
+    if security._auth_failures.blocked(ip): raise HTTPException(429, "Слишком много попыток. Повторите через 10 минут")
+    viewer = False
+    if settings.password and hmac.compare_digest(body.password.encode(), settings.password.encode()): pass
+    elif settings.viewer_password and hmac.compare_digest(body.password.encode(), settings.viewer_password.encode()): viewer = True
+    else:
+        security._auth_failures.hit(ip)
+        raise HTTPException(401, "Неверный пароль")
+    audit.record("viewer" if viewer else "editor", "POST", "/api/session", 200)
+    response = JSONResponse({"ok": True, "role": "viewer" if viewer else "editor"})
+    response.raw_headers.append(security._cookie_header(request, "", 0, viewer=not viewer))
+    response.raw_headers.append(security._cookie_header(request, security.make_cookie(password=body.password), security.COOKIE_DAYS * 86400, viewer=viewer))
+    return response
+
+
+@app.post("/api/logout")
+async def logout(request: Request):
+    response = JSONResponse({"ok": True})
+    for viewer in (False, True): response.raw_headers.append(security._cookie_header(request, "", 0, viewer=viewer))
+    return response
+
+
+@app.get("/api/session")
+async def session(request: Request):
+    return {"role": "viewer" if security.auth_user(request) == "viewer" else "editor",
+            "workspace": settings.deployment_name}
+
+
 @app.get("/api/health")
 async def health():
     d = await ops.health(S)
-    d["features"] = ["audio", "segment_edit", "notes_edit", "task_done", "retry_asr", "search"]
+    d["features"] = ["audio", "segment_edit", "notes_edit", "task_done", "retry_asr", "search", "media_import", "viewer_role", "readiness", "audit"]
     return d
 
 
@@ -179,6 +222,49 @@ async def ready():
 @app.get("/metrics")
 async def metrics():
     return PlainTextResponse(await ops.metrics(S), media_type="text/plain; version=0.0.4")
+
+
+@app.get("/api/admin/readiness")
+async def readiness():
+    from .imports import decoder
+    import os
+    d = await ops.health(S)
+    try: media = os.access(decoder(), os.X_OK)
+    except (RuntimeError, ImportError): media = False
+    return {"health": d, "workspace": settings.deployment_name,
+            "checks": [
+                {"name": "Распознавание речи", "ok": d["whisper"]},
+                {"name": "Модель протокола", "ok": d["llm"]},
+                {"name": "Браузер для Jitsi", "ok": d["browser"]},
+                {"name": "Детектор речи", "ok": d["vad_model"]},
+                {"name": "Импорт аудио и видео", "ok": media},
+                {"name": "Защита входа", "ok": bool(settings.password or settings.auth_header)},
+                {"name": "Ключ резервных копий", "ok": d["backup_key_ready"]},
+                {"name": "Копия не старше 25 часов", "ok": d["backup_age_hours"] is not None and d["backup_age_hours"] <= 25},
+                {"name": "Журнал изменений", "ok": not audit.last_error},
+            ], "allowed_hosts": settings.allowed_hosts,
+            "limits": {"meetings": settings.max_meetings, "minutes": settings.max_meeting_seconds // 60,
+                       "upload_mb": settings.max_upload_bytes // 1024 ** 2, "audio_days": settings.audio_retention_days,
+                       "meeting_days": settings.retention_days},
+            "viewer_enabled": bool(settings.viewer_password),
+            "notice": "Готовность компонентов не подтверждает совместимость с вашим Jitsi. Проведите тестовый созвон."}
+
+
+@app.get("/api/admin/diagnostics")
+async def diagnostics():
+    import platform
+    from importlib.metadata import version
+    report = await readiness()
+    report.update(product="VoiceMind Meet", version="0.2.0", platform=platform.system(), architecture=platform.machine(),
+                  packages={p: version(p) for p in ("fastapi", "playwright", "onnxruntime", "imageio-ffmpeg")})
+    # Do not export deployment host names or arbitrary workspace labels to support.
+    report.pop("allowed_hosts", None); report.pop("workspace", None)
+    return JSONResponse(report, headers={"Content-Disposition": 'attachment; filename="voicemind-diagnostics.json"'})
+
+
+@app.get("/api/admin/audit")
+async def audit_events():
+    return await asyncio.to_thread(audit.recent)
 
 
 @app.post("/api/admin/backup")
@@ -212,6 +298,46 @@ async def list_meetings(q: str = "", status: str = ""):
         if found is None: continue
         out.append({**m.summary(), **({"match": found} if found else {})})
     return out
+
+
+async def _upload_stream(request, timeout=600):
+    try:
+        async with asyncio.timeout(timeout):
+            async for chunk in request.stream(): yield chunk
+    except TimeoutError:
+        raise HTTPException(408, "Загрузка заняла слишком много времени. Повторите на более стабильном соединении")
+
+
+@app.post("/api/import", status_code=202)
+async def import_recording(request: Request, filename: str = Query(default="Запись", max_length=250), title: str = Query(default="", max_length=120)):
+    import os
+    from .imports import process_recording
+    active = sum(m.status in ("joining", "live", "processing", "reconnecting") for m in S.meetings.values())
+    security.check_create(request, active)
+    if shutil.disk_usage(settings.data_dir).free < settings.min_disk_bytes + settings.max_upload_bytes + settings.max_meeting_seconds * 16000 * 2 * 2:
+        raise HTTPException(507, "Для загрузки и обработки недостаточно свободного места")
+    m = Meeting(new_id(), "", title.strip() or Path(filename.replace("\\", "/")).name[:120], "", asr=S.asr, notes=S.notes, browsers=S.browsers)
+    m.status = "processing"
+    m.source = {"kind": "upload", "name": Path(filename.replace("\\", "/")).name, "stage": "uploading", "progress": 0}
+    S.meetings[m.id] = m; m.save()
+    complete = False
+    try:
+        size = 0
+        with (m.dir / "source.input").open("xb") as out:
+            async for chunk in _upload_stream(request):
+                size += len(chunk)
+                if size > settings.max_upload_bytes: raise HTTPException(413, "Файл слишком большой")
+                if shutil.disk_usage(m.dir).free < settings.min_disk_bytes: raise HTTPException(507, "Недостаточно места на диске")
+                out.write(chunk)
+            if not size: raise HTTPException(400, "Выберите непустой файл записи")
+            out.flush(); os.fsync(out.fileno())
+        m.source.update(stage="queued", bytes=size); m.save()
+        complete = True
+        m._spawn(process_recording(m))
+        return m.summary()
+    finally:
+        if not complete:
+            await m.dispose(); S.meetings.pop(m.id, None); shutil.rmtree(m.dir, ignore_errors=True)
 
 
 @app.post("/api/meetings")
@@ -248,6 +374,9 @@ async def edit_segment(mid: str, sid: int, body: SegmentEdit):
     m = _get(mid)
     if not body.text.strip():
         raise HTTPException(400, "Пустую реплику сохранить нельзя")
+    previous = next((s for s in m.segments if s["id"] == sid), None)
+    if previous and body.base_text is not None and previous["text"] != body.base_text:
+        raise HTTPException(409, "Реплика изменена другим редактором. Обновите страницу")
     seg = m.edit_segment(sid, body.text)
     if seg is None:
         raise HTTPException(404, "Нет такой реплики")
@@ -306,7 +435,10 @@ async def retry_asr(mid: str):
     if m.status in ("live", "joining", "processing", "reconnecting"):
         raise HTTPException(409, "Дождитесь завершения текущей обработки")
     m._set_status("processing")
-    m._spawn(m.retry_failed())
+    if m.source.get("kind") == "upload" and (m.dir / "source.input").exists():
+        from .imports import process_recording
+        m._spawn(process_recording(m))
+    else: m._spawn(m.retry_failed())
     return {"ok": True}
 
 
@@ -343,6 +475,8 @@ async def stop_meeting(mid: str):
 @app.post("/api/meetings/{mid}/notes")
 async def regenerate_notes(mid: str):
     m = _get(mid)
+    if m.source.get("kind") == "upload" and m.status == "processing":
+        raise HTTPException(409, "Дождитесь конца обработки записи")
     if not m.segments:
         raise HTTPException(400, "Пока нечего записывать в протокол: никто не говорил.")
     if m.notes_status == "working":
@@ -485,6 +619,11 @@ async def meeting_ws(ws: WebSocket, mid: str):
 
 @app.get("/")
 async def index():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/settings")
+async def settings_page():
     return FileResponse(STATIC / "index.html")
 
 

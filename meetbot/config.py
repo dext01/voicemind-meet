@@ -36,6 +36,10 @@ class Settings:
     # Пароль на веб-интерфейс (логин любой). Пусто — без пароля, только для локальной машины.
     password: str = _env("PASSWORD", "")
 
+    viewer_password: str = _env("VIEWER_PASSWORD", "")
+    max_upload_bytes: int = int(_env("MAX_UPLOAD_BYTES", "536870912"))
+    deployment_name: str = _env("DEPLOYMENT_NAME", "Рабочее пространство")[:100]
+
     # Явно перечисляйте доверенные серверы, в том числе внутренний Jitsi компании.
     allowed_hosts: tuple[str, ...] = field(default_factory=lambda: tuple(
         h.strip().lower() for h in _env("ALLOWED_HOSTS", "meet.ffmuc.net,meet.jit.si").split(",") if h.strip()))
@@ -75,6 +79,12 @@ class Settings:
     backup_key_file: Path = field(default_factory=lambda: Path(_env("BACKUP_KEY_FILE", str(ROOT / ".secrets" / "backup.key"))))
 
     def __post_init__(self):
+        if self.viewer_password and (not self.password or self.viewer_password == self.password):
+            raise ValueError("VM_VIEWER_PASSWORD требует отдельный VM_PASSWORD и должен отличаться от него")
+        if not 1 <= self.max_participants <= 200 or not 60 <= self.max_meeting_seconds <= 86400:
+            raise ValueError("Некорректные лимиты длительности или участников")
+        if not 4096 <= self.max_upload_bytes <= 2 * 1024 ** 3 or self.llm_ctx_tokens < 4096:
+            raise ValueError("Некорректный лимит загрузки или контекст модели")
         if self.max_meetings < 1 or self.max_pending < 1 or not self.allowed_hosts:
             raise ValueError("VM_MAX_MEETINGS, VM_MAX_PENDING и VM_ALLOWED_HOSTS должны быть заданы корректно")
         if self.host not in ("127.0.0.1", "::1", "localhost") and not (self.password or self.auth_header):

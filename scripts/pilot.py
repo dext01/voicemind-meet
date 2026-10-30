@@ -51,6 +51,8 @@ def init():
             'VM_RESOURCE_HOSTS=web-cdn.jitsi.net', '',
         ])); path.chmod(0o600)
     env = environment()
+    if env.get('VM_PASSWORD') and 'VM_VIEWER_PASSWORD' not in env:
+        with path.open('a') as out: out.write('\nVM_VIEWER_PASSWORD=' + secrets.token_urlsafe(24) + '\n')
     key = Path(env.get('VM_BACKUP_KEY_FILE', str(ROOT / '.secrets/backup.key')))
     key.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not key.exists(): key.write_bytes(secrets.token_bytes(32)); key.chmod(0o600)
@@ -93,6 +95,7 @@ def serve():
     port = int(env.get('VM_PORT', '8700'))
     for n in (8178, 8179, port):
         with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try: s.bind(('127.0.0.1', n))
             except OSError: raise RuntimeError(f'Порт {n} уже занят. Чужой процесс не остановлен.')
     required = ['build/whisper/bin/whisper-server', 'build/llama/bin/llama-server',
@@ -112,7 +115,7 @@ def serve():
         if logpath.exists() and logpath.stat().st_size > 10 * 1024**2:
             logpath.replace(RUNTIME / f'{name}.previous.log')
         f = logpath.open('ab'); logs.append(f)
-        p = subprocess.Popen(args, env=env, stdout=f, stderr=f, start_new_session=True)
+        p = subprocess.Popen(args, env=env, stdout=f, stderr=f, start_new_session=env.get("VM_SERVICE_GROUP") != "1")
         children.append(p); return p
     def wait_url(url, timeout=180, authenticated=False):
         until = time.monotonic() + timeout
@@ -145,7 +148,10 @@ def serve():
             if p.poll() is None:
                 p.send_signal(signal.SIGTERM)
                 try: p.wait(timeout=40)
-                except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL); p.wait()
+                except subprocess.TimeoutExpired:
+                    if env.get("VM_SERVICE_GROUP") == "1": p.kill()
+                    else: os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
         for f in logs: f.close()
         pidfile.unlink(missing_ok=True); lock.close()
 

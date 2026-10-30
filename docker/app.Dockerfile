@@ -4,10 +4,10 @@ FROM mcr.microsoft.com/playwright/python:v1.64.0-noble
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY --chown=pwuser:pwuser meetbot ./meetbot
-COPY --chown=pwuser:pwuser tools ./tools
-RUN mkdir -p /data /backups && chown pwuser:pwuser /data /backups
-USER pwuser
+COPY --chown=1000:1000 meetbot ./meetbot
+COPY --chown=1000:1000 tools ./tools
+RUN mkdir -p /data /backups && chown 1000:1000 /data /backups
+USER 1000:1000
 ENV VM_HOST=0.0.0.0 VM_PORT=8700 VM_DATA_DIR=/data VM_MODELS_DIR=/models PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
 EXPOSE 8700
 CMD ["python", "-m", "meetbot.server"]

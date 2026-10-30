@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from starlette.datastructures import Headers
 from starlette.requests import HTTPConnection
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, RedirectResponse, JSONResponse
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from . import config, ops
@@ -32,9 +32,10 @@ from . import config, ops
 log = logging.getLogger("meetbot.security")
 
 COOKIE = "vm_auth"
+VIEW_COOKIE = "vm_viewer"
 COOKIE_DAYS = 30
 # Пути без входа: проверка живости для Docker/systemd и балансировщика.
-PUBLIC_PATHS = ("/healthz",)
+PUBLIC_PATHS = ("/healthz", "/login", "/api/session", "/static/auth.js", "/static/app.css", "/static/icon.svg")
 _UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -95,22 +96,22 @@ def check_create(conn: HTTPConnection, active: int) -> None:
 
 # --- вход ---------------------------------------------------------------------------
 
-def _cookie_key() -> bytes:
-    return hashlib.sha256(b"voicemind-meet-cookie|" + _s().password.encode()).digest()
+def _cookie_key(password: str | None = None) -> bytes:
+    return hashlib.sha256(b"voicemind-meet-cookie|" + (_s().password if password is None else password).encode()).digest()
 
 
-def make_cookie(now: float | None = None) -> str:
+def make_cookie(now: float | None = None, *, password: str | None = None) -> str:
     exp = str(int((now or time.time()) + COOKIE_DAYS * 86400))
-    sig = hmac.new(_cookie_key(), exp.encode(), "sha256").hexdigest()
+    sig = hmac.new(_cookie_key(password), exp.encode(), "sha256").hexdigest()
     return f"{exp}.{sig}"
 
 
-def cookie_valid(value: str | None, now: float | None = None) -> float:
+def cookie_valid(value: str | None, now: float | None = None, *, password: str | None = None) -> float:
     """Сколько секунд cookie ещё действует (0 — недействительна)."""
     if not value or "." not in value:
         return 0.0
     exp, _, sig = value.partition(".")
-    good = hmac.new(_cookie_key(), exp.encode(), "sha256").hexdigest()
+    good = hmac.new(_cookie_key(password), exp.encode(), "sha256").hexdigest()
     if not exp.isdigit() or not hmac.compare_digest(sig.encode(), good.encode()):
         return 0.0
     return max(0.0, int(exp) - (now or time.time()))
@@ -143,6 +144,10 @@ def auth_user(conn: HTTPConnection) -> str | None:
         pwd = _basic_password(conn.headers.get("authorization"))
         if pwd is not None and hmac.compare_digest(pwd.encode(), s.password.encode()):
             return "password"
+        viewer = s.viewer_password
+        if viewer and (cookie_valid(conn.cookies.get(VIEW_COOKIE), password=viewer) or
+                       (pwd is not None and hmac.compare_digest(pwd.encode(), viewer.encode()))):
+            return "viewer"
         return None
     if s.auth_header:
         return None
@@ -198,10 +203,10 @@ def security_headers(conn: HTTPConnection) -> list[tuple[bytes, bytes]]:
     return h
 
 
-def _cookie_header(conn: HTTPConnection, value: str, max_age: int) -> tuple[bytes, bytes]:
+def _cookie_header(conn: HTTPConnection, value: str, max_age: int, *, viewer: bool = False) -> tuple[bytes, bytes]:
     mode = _s().cookie_secure
     secure = mode in ("1", "true", "yes") or (mode == "auto" and conn.url.scheme in ("https", "wss"))
-    parts = [f"{COOKIE}={value}", "Path=/", f"Max-Age={max_age}", "HttpOnly", "SameSite=Strict"]
+    parts = [f"{VIEW_COOKIE if viewer else COOKIE}={value}", "Path=/", f"Max-Age={max_age}", "HttpOnly", "SameSite=Strict"]
     if secure:
         parts.append("Secure")
     return b"set-cookie", "; ".join(parts).encode("latin-1")
@@ -248,7 +253,7 @@ class _Guard:
             return await self.app(scope, receive, send)
 
         method = scope.get("method", "GET")
-        if path in PUBLIC_PATHS or (path == "/metrics" and _metrics_token_ok(conn)):
+        if (path in PUBLIC_PATHS and (path != "/api/session" or method == "POST")) or (path == "/metrics" and _metrics_token_ok(conn)):
             return await self._serve(conn, scope, receive, send, cookie=False)
 
         ip = client_ip(conn)
@@ -260,12 +265,14 @@ class _Guard:
                     return await self._reply(conn, scope, receive, send, 429,
                                              "Слишком много попыток входа. Подождите 10 минут.")
                 log.warning("неверный пароль с %s", ip)
+            if method == "GET" and "text/html" in conn.headers.get("accept", ""):
+                return await RedirectResponse("/login", status_code=303)(scope, receive, send)
             if s.password:
                 return await self._reply(conn, scope, receive, send, 401, "Нужен пароль", {
                     "www-authenticate": 'Basic realm="VoiceMind Meet", charset="UTF-8"'})
             return await self._reply(conn, scope, receive, send, 401,
                                      "Нужен вход через единый вход компании (SSO).")
-        if _auth_failures.blocked(ip) and user == "password" and not conn.cookies.get(COOKIE):
+        if _auth_failures.blocked(ip) and user in ("password", "viewer") and not (cookie_valid(conn.cookies.get(COOKIE)) or (s.viewer_password and cookie_valid(conn.cookies.get(VIEW_COOKIE), password=s.viewer_password))):
             return await self._reply(conn, scope, receive, send, 429,
                                      "Слишком много попыток входа. Подождите 10 минут.")
 
@@ -274,6 +281,9 @@ class _Guard:
                         conn.headers.get("origin"))
             return await self._reply(conn, scope, receive, send, 403, "Запрос с чужого сайта отклонён.")
 
+        if user == "viewer" and ((method in _UNSAFE and path != "/api/logout") or path.startswith("/api/admin/")):
+            return await self._reply(conn, scope, receive, send, 403, "Доступ только для просмотра")
+
         if path == "/logout":
             # 401 заставляет браузер забыть введённый пароль, а cookie стираем.
             return await self._reply(conn, scope, receive, send, 401,
@@ -281,32 +291,42 @@ class _Guard:
                                          "www-authenticate": 'Basic realm="VoiceMind Meet", charset="UTF-8"'
                                      } if s.password else {}, clear_cookie=True)
 
-        refresh = bool(s.password) and user == "password" and \
-            cookie_valid(conn.cookies.get(COOKIE)) < 7 * 86400
-        return await self._serve(conn, scope, receive, send, cookie=refresh)
+        viewer = user == "viewer"
+        secret = s.viewer_password if viewer else s.password
+        refresh = bool(secret) and user in ("password", "viewer") and cookie_valid(
+            conn.cookies.get(VIEW_COOKIE if viewer else COOKIE), password=secret) < 7 * 86400
+        return await self._serve(conn, scope, receive, send, cookie=refresh, viewer=viewer)
 
-    async def _serve(self, conn, scope, receive, send, *, cookie: bool):
+    async def _serve(self, conn, scope, receive, send, *, cookie: bool, viewer: bool = False):
         s = _s()
+        limit = s.max_upload_bytes if scope.get("path") == "/api/import" else s.max_body
         length = Headers(scope=scope).get("content-length")
-        if length is not None and (not length.isdigit() or int(length) > s.max_body):
+        if length is not None and (not length.isdigit() or int(length) > limit):
             return await self._reply(conn, scope, receive, send, 413, "Слишком большой запрос.")
 
-        received = 0
         started = False
+        # Small API bodies are validated before invoking FastAPI/HTTP middleware.
+        # Raising from receive() after response start can become a broken 200/500.
+        buffered = []
+        if scope.get("path") != "/api/import":
+            received = 0
+            while True:
+                msg = await receive()
+                if msg["type"] == "http.disconnect": return
+                received += len(msg.get("body", b""))
+                if received > limit:
+                    return await self._reply(conn, scope, receive, send, 413, "Слишком большой запрос.")
+                buffered.append(msg)
+                if not msg.get("more_body", False): break
 
         async def limited_receive():
-            nonlocal received
-            msg = await receive()
-            if msg["type"] == "http.request":
-                received += len(msg.get("body", b""))
-                if received > s.max_body:
-                    raise _BodyTooLarge
-            return msg
+            if buffered: return buffered.pop(0)
+            return await receive()
 
         extra = security_headers(conn)
         if cookie:
             # Браузеры не всегда отправляют пароль при открытии WebSocket, а cookie — всегда.
-            extra.append(_cookie_header(conn, make_cookie(), COOKIE_DAYS * 86400))
+            extra.append(_cookie_header(conn, make_cookie(password=s.viewer_password if viewer else s.password), COOKIE_DAYS * 86400, viewer=viewer))
 
         async def send_with_headers(msg):
             nonlocal started
@@ -326,12 +346,13 @@ class _Guard:
 
     async def _reply(self, conn, scope, receive, send, status: int, text: str,
                      headers: dict | None = None, clear_cookie: bool = False):
-        resp = PlainTextResponse(text, status_code=status, headers=headers or {})
+        resp = JSONResponse({"detail": text}, status_code=status, headers=headers or {}) if scope.get("path", "").startswith("/api/") else PlainTextResponse(text, status_code=status, headers=headers or {})
         for k, v in security_headers(conn):
             if k.decode() not in resp.headers:
                 resp.raw_headers.append((k, v))
         if clear_cookie:
             resp.raw_headers.append(_cookie_header(conn, "", 0))
+            resp.raw_headers.append(_cookie_header(conn, "", 0, viewer=True))
         await resp(scope, receive, send)
 
 
