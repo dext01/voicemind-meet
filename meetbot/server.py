@@ -97,7 +97,7 @@ async def revalidate_static(request, call_next):
     if S.maintenance and request.method in ("POST", "PUT", "PATCH", "DELETE"):
         return JSONResponse({"detail": "Выполняется резервное копирование, повторите через несколько секунд"}, status_code=503)
     resp = await call_next(request)
-    if request.method in ("POST", "PUT", "PATCH", "DELETE") and resp.status_code < 400 and request.url.path != "/api/session":
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and resp.status_code < 400 and request.url.path not in ("/api/session", "/api/local-session"):
         audit.record(security.auth_user(request), request.method, request.url.path, resp.status_code)
     if request.url.path == "/" or request.url.path.startswith(("/static/", "/m/")):
         resp.headers["Cache-Control"] = "no-cache"
@@ -165,6 +165,31 @@ class Login(BaseModel):
     password: str = Field(min_length=1, max_length=500)
 
 
+class LaunchToken(BaseModel):
+    token: str = Field(min_length=20, max_length=100)
+
+
+@app.post('/api/admin/launch-ticket')
+async def launch_ticket(request: Request):
+    from . import launch
+    launch.require_local(request)
+    if not settings.password: raise HTTPException(409, 'Быстрый вход требует пароль редактора')
+    return {'token': launch.issue()}
+
+
+@app.post('/api/local-session')
+async def local_session(body: LaunchToken, request: Request):
+    from . import launch
+    launch.require_local(request)
+    if not settings.password or not security._same_origin(request): raise HTTPException(403, 'Вход отклонён')
+    launch.consume(body.token)
+    audit.record('editor', 'POST', '/api/local-session', 200)
+    response = JSONResponse({'ok': True, 'role': 'editor'})
+    response.raw_headers.append(security._cookie_header(request, '', 0, viewer=True))
+    response.raw_headers.append(security._cookie_header(request, security.make_cookie(), security.COOKIE_DAYS * 86400))
+    return response
+
+
 @app.get("/login")
 async def login_page():
     return FileResponse(STATIC / "login.html", headers={"Cache-Control": "no-store"})
@@ -198,7 +223,22 @@ async def logout(request: Request):
 @app.get("/api/session")
 async def session(request: Request):
     return {"role": "viewer" if security.auth_user(request) == "viewer" else "editor",
-            "workspace": settings.deployment_name}
+            "workspace": settings.deployment_name, "public_url": settings.public_url,
+            "allowed_hosts": settings.allowed_hosts,
+            "limits": {"upload_bytes": settings.max_upload_bytes, "minutes": settings.max_meeting_seconds // 60,
+                       "meetings": settings.max_meetings, "audio_days": settings.audio_retention_days,
+                       "meeting_days": settings.retention_days}}
+
+
+def _active_meetings():
+    return [m for m in S.meetings.values() if m.status not in ('done', 'error', 'interrupted') or m.notes_status == 'working']
+
+
+@app.get('/api/availability')
+async def availability():
+    active = _active_meetings()
+    return {'busy': len(active) >= settings.max_meetings,
+            'active': [{'id': m.id, 'title': m.title, 'status': m.status} for m in active]}
 
 
 @app.get("/api/health")
@@ -312,7 +352,7 @@ async def _upload_stream(request, timeout=600):
 async def import_recording(request: Request, filename: str = Query(default="Запись", max_length=250), title: str = Query(default="", max_length=120)):
     import os
     from .imports import process_recording
-    active = sum(m.status in ("joining", "live", "processing", "reconnecting") for m in S.meetings.values())
+    active = len(_active_meetings())
     security.check_create(request, active)
     if shutil.disk_usage(settings.data_dir).free < settings.min_disk_bytes + settings.max_upload_bytes + settings.max_meeting_seconds * 16000 * 2 * 2:
         raise HTTPException(507, "Для загрузки и обработки недостаточно свободного места")
@@ -350,7 +390,7 @@ async def create_meeting(body: NewMeeting, request: Request):
     for m in S.meetings.values():
         if m.url == url and m.status in ("joining", "live", "reconnecting"):
             return m.summary()          # бот уже в этой комнате
-    active = sum(m.status in ("joining", "live", "processing", "reconnecting") for m in S.meetings.values())
+    active = len(_active_meetings())
     security.check_create(request, active)
     if shutil.disk_usage(settings.data_dir).free < settings.min_disk_bytes:
         raise HTTPException(507, "Недостаточно места для записи встречи")
@@ -514,6 +554,14 @@ def _disposition(name: str) -> str:
     return f"attachment; filename=\"protocol\"; filename*=UTF-8''{quote(name)}"
 
 
+@app.get('/api/meetings/{mid}/export.html')
+async def export_html(mid: str, transcript: bool = False):
+    from .handout import to_html
+    m = _get(mid)
+    return Response(to_html(m.full(), transcript=transcript), media_type='text/html',
+                    headers={'Content-Disposition': _disposition(_filename(m, 'html'))})
+
+
 @app.get("/api/meetings/{mid}/export.md")
 async def export_md(mid: str):
     m = _get(mid)
@@ -622,6 +670,8 @@ async def index():
     return FileResponse(STATIC / "index.html")
 
 
+@app.get('/help')
+@app.get('/access')
 @app.get("/settings")
 async def settings_page():
     return FileResponse(STATIC / "index.html")

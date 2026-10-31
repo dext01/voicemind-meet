@@ -157,12 +157,36 @@ def serve():
 
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument('command', choices=['init','serve','start','stop','status','backup','backup-auto','restore','doctor'])
+    ap = argparse.ArgumentParser(); ap.add_argument('command', choices=['init','serve','start','open','copy-password','stop','status','backup','backup-auto','restore','doctor'])
     ap.add_argument('archive', nargs='?'); ap.add_argument('--to', dest='destination')
+    ap.add_argument('--role', choices=['editor', 'viewer'], default='viewer')
     args = ap.parse_args()
     if args.command == 'init': return init()
     if args.command == 'serve': return serve()
     if args.command == 'stop': return stop()
+    if args.command == 'open':
+        env = environment(); port = env.get('VM_PORT', '8700')
+        print('Ожидаю готовности VoiceMind…', flush=True)
+        until = time.monotonic() + 180
+        while True:
+            try:
+                result = api('/api/admin/launch-ticket', 'POST', timeout=3)
+                break
+            except urllib.error.HTTPError:
+                raise RuntimeError('Не удалось создать быстрый вход. Проверьте пароль и обновление сервера.')
+            except (OSError, urllib.error.URLError):
+                if time.monotonic() >= until: raise RuntimeError('Программа не запустилась. Выполните scripts/pilot.py doctor')
+                time.sleep(.5)
+        import webbrowser
+        webbrowser.open(f'http://127.0.0.1:{port}/login#ticket=' + result['token'])
+        print('Открыт вход владельца. Одноразовая ссылка действует 60 секунд.'); return
+    if args.command == 'copy-password':
+        if sys.platform != 'darwin': raise RuntimeError('Копирование доступно на macOS')
+        key = 'VM_VIEWER_PASSWORD' if args.role == 'viewer' else 'VM_PASSWORD'
+        password = environment().get(key, '')
+        if not password: raise RuntimeError('Пароль этой роли не настроен')
+        subprocess.run(['/usr/bin/pbcopy'], input=password.encode(), check=True)
+        print('Пароль ' + ('наблюдателя' if args.role == 'viewer' else 'редактора') + ' скопирован. Передавайте только членам этой команды: доступ охватывает всю историю.'); return
     if args.command == 'start':
         init()
         if sys.platform == 'darwin':

@@ -64,7 +64,7 @@ let view = null;
 function route() {
   if (view && view.destroy) view.destroy();
   const m = location.pathname.match(/^\/m\/([\w-]+)/);
-  view = location.pathname === '/settings' ? new SystemView() : m ? new MeetingView(m[1]) : new HomeView();
+  view = location.pathname === '/help' ? new HelpView() : location.pathname === '/access' ? new AccessView() : location.pathname === '/settings' ? new SystemView() : m ? new MeetingView(m[1]) : new HomeView();
 }
 function go(path) { history.pushState(null, '', path); route(); window.scrollTo(0, 0); }
 window.addEventListener('popstate', route);
@@ -90,17 +90,32 @@ class HomeView {
     };
     $('#upload-form').onsubmit=e=>this.upload(e);
     $('#cancel-upload').onclick=()=>this.uploadRequest?.abort();
+    $('#file-limits').textContent=`До ${Math.floor(session.limits.upload_bytes/1024**2)} МБ и ${session.limits.minutes} минут на запись. Одновременно: ${session.limits.meetings}.`;
+    $('#storage-note').textContent=`Перед записью предупредите участников. Аудио: ${session.limits.audio_days ? session.limits.audio_days+' дней' : 'без автоматического удаления'}, история: ${session.limits.meeting_days ? session.limits.meeting_days+' дней' : 'без автоматического удаления'}. Скачайте нужное заранее.`;
+    $('#jitsi-hint').textContent='Сначала войдите в комнату сами, затем позовите бота. Доступные серверы: '+session.allowed_hosts.join(', ')+'.';
     try { const last = localStorage.getItem('vm-last-host'); if (last) $('#url').placeholder = last + '/planerka'; } catch (e) {}
     form.addEventListener('submit', (e) => this.submit(e));
     this.query = '';
     $('#meeting-search').addEventListener('input', (e) => { this.query = e.target.value; clearTimeout(this.searchTimer); this.searchTimer = setTimeout(() => this.load(), 200); });
     this.load();
+    this.availability();
     this.timer = setInterval(() => this.load(), 5000);
+    this.availabilityTimer = setInterval(() => this.availability(), 5000);
   }
-  destroy() { this.destroyed=true;this.uploadRequest?.abort();clearInterval(this.timer); clearTimeout(this.searchTimer); }
+  destroy() { this.destroyed=true;this.uploadRequest?.abort();clearInterval(this.timer);clearInterval(this.availabilityTimer); clearTimeout(this.searchTimer); }
+  async availability(){
+    if(readOnly())return;
+    try{
+      const r=await api('/api/availability');if(this.destroyed)return;
+      $('#availability').innerHTML=r.busy?`<p class="notice">Сейчас обрабатывается ${r.active.length} ${plural(r.active.length,'встреча','встречи','встреч')}. Начните следующую после завершения. ${r.active.map(m=>`<a href="/m/${esc(m.id)}" data-link>${esc(m.title)}</a>`).join(' · ')}</p>`:'';
+      this.busy=r.busy;
+    }catch(e){if(!this.destroyed)$('#availability').innerHTML='<p class="notice">Нет связи с VoiceMind. Проверьте, что компьютер с программой включён и подключён к сети.</p>';}
+  }
   upload(e) {
     e.preventDefault();const form=e.target,file=form.elements.recording.files[0],error=$('#upload-error'),progress=$('#upload-progress'),button=form.querySelector('[type=submit]'),cancel=$('#cancel-upload');
     if(!file)return;
+    if(this.busy){error.textContent='Дождитесь завершения текущей обработки — ссылка на неё выше.';error.hidden=false;return;}
+    if(!file.size || file.size>session.limits.upload_bytes){error.textContent=`Выберите непустой файл до ${Math.floor(session.limits.upload_bytes/1024**2)} МБ.`;error.hidden=false;return;}
     error.hidden=true;button.disabled=true;cancel.hidden=false;progress.hidden=false;progress.value=0;
     const xhr=this.uploadRequest=new XMLHttpRequest();
     xhr.open('POST','/api/import?filename='+encodeURIComponent(file.name)+'&title='+encodeURIComponent(form.elements.title.value));
@@ -116,6 +131,9 @@ class HomeView {
     err.hidden = true;
     btn.disabled = true;
     try {
+      if(this.busy)throw new Error('Сначала завершите текущую встречу или дождитесь обработки — ссылка на неё выше.');
+      let address;try{address=new URL(f.url.value.trim());}catch(e){throw new Error('Вставьте полную ссылку на комнату Jitsi, начиная с https://');}
+      if(address.protocol!=='https:' || !session.allowed_hosts.includes(address.host.toLowerCase()))throw new Error('Поддерживается Jitsi на '+session.allowed_hosts.join(', ')+'. Запись из другого сервиса можно загрузить файлом.');
       const m = await api('/api/meetings', { method: 'POST', body: JSON.stringify({
         url: f.url.value, title: f.title.value, glossary: f.glossary.value, password: f.password.value }) });
       try { localStorage.setItem('vm-last-host', new URL(m.url).origin); } catch (e) {}
@@ -172,18 +190,23 @@ class MeetingView {
     this.closed = true;
     clearInterval(this.clock);
     if (this.ws) this.ws.close();
+    clearTimeout(this.reconnectTimer);
     this.editor?.close();
+    this.shareDialog?.close();
     const audio = $('#audio-player'); if (audio) audio.pause();
   }
 
   connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = (this.ws = new WebSocket(`${proto}://${location.host}/api/meetings/${this.id}/ws`));
+    ws.onopen=()=>{if(this.closed)return;$('#connection-status').hidden=true;this.retryCount=0;};
     ws.onmessage = (e) => this.onEvent(JSON.parse(e.data));
     ws.onclose = (e) => {
       if (this.closed) return;
+      if(e.code===4401){location.replace('/login?next='+encodeURIComponent('/m/'+this.id));return;}
       if (e.code === 4404) { $('#app').innerHTML = '<div class="placeholder"><div class="big">🔍</div>Встреча не найдена. <a href="/" data-link>Ко всем встречам</a></div>'; return; }
-      setTimeout(() => !this.closed && this.connect(), 1500);
+      const status=$('#connection-status');status.hidden=false;status.className='banner error';status.textContent='Связь с VoiceMind потеряна. Пытаюсь подключиться. Если Mac уснул или выключен, попросите владельца включить его.';
+      this.reconnectTimer=setTimeout(() => !this.closed && this.connect(), Math.min(1500*2**(this.retryCount||0),15000));this.retryCount=(this.retryCount||0)+1;
     };
   }
 
@@ -306,9 +329,10 @@ class MeetingView {
       acts.push(`<button class="btn" id="a-notes" ${m.notes_status === 'working' ? 'disabled' : ''}>${icon('spark')}${m.notes ? 'Обновить протокол' : 'Сделать протокол'}</button>`);
     }
     if (m.transcript.length) acts.push(`<div class="menu"><button class="btn primary" id="a-export">${icon('down')}Скачать</button></div>`);
+    if(m.notes)acts.push('<button class="btn" id="a-share">Передать команде</button>');
     if (['done', 'error', 'interrupted'].includes(m.status) && (m.failures?.length || m.status === 'interrupted' || (m.source?.kind==='upload' && m.status==='error'))) acts.push('<button class="btn" id="a-retry">Дораспознать сохранённый звук</button>');
     if (['done', 'error', 'interrupted'].includes(m.status)) acts.push(`<button class="btn ghost" id="a-del" title="Удалить встречу">${icon('trash')}</button>`);
-    $('#mt-actions').innerHTML = readOnly() ? acts.filter(x=>x.includes('a-export')).join('') : acts.join('');
+    $('#mt-actions').innerHTML = readOnly() ? acts.filter(x=>x.includes('a-export')||x.includes('a-share')).join('') : acts.join('');
     $('#a-retry')?.addEventListener('click', async e => {
       e.currentTarget.disabled = true;
       try { await api(`/api/meetings/${this.id}/retry-asr`, { method: 'POST' }); await this.resync(); }
@@ -322,6 +346,7 @@ class MeetingView {
       try { await api(`/api/meetings/${this.id}/notes`, { method: 'POST' }); this.setTab('notes', true); } catch (ex) { toast(ex.message); }
     });
     $('#a-export')?.addEventListener('click', (e) => this.exportMenu(e.currentTarget.parentElement));
+    $('#a-share')?.addEventListener('click',()=>{this.shareDialog=showShare(this.m);});
     $('#a-del')?.addEventListener('click', async () => {
       if (!confirm('Удалить встречу вместе с записью и протоколом? Это нельзя отменить.')) return;
       try { await api(`/api/meetings/${this.id}`, { method: 'DELETE' }); go('/'); } catch (ex) { toast(ex.message); }
@@ -344,6 +369,7 @@ class MeetingView {
     const list = document.createElement('div');
     list.className = 'menu-list';
     list.innerHTML = `
+      <a href="/api/meetings/${this.id}/export.html">${icon('doc')}Протокол для отправки (.html)</a>
       <a href="/api/meetings/${this.id}/export.docx">${icon('doc')}Word (.docx)</a>
       <a href="/api/meetings/${this.id}/export.md">${icon('md')}Markdown (.md)</a>
       <button data-copy>${icon('copy')}Скопировать протокол</button>
@@ -558,7 +584,7 @@ class SystemView {
 }
 
 async function bootstrap(){
-  try{session=await api('/api/session');$('#settings-link').hidden=readOnly();route();}catch(e){}
+  try{session=await api('/api/session');$('#settings-link').hidden=readOnly();$('#access-link').hidden=readOnly();route();}catch(e){$('#app').innerHTML='<p class="banner error">Не удалось открыть пространство. Проверьте подключение и обновите страницу.</p>';}
 }
 new MutationObserver(()=>{
   if(!readOnly())return;

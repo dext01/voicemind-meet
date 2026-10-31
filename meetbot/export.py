@@ -19,7 +19,8 @@ def _when(m: dict) -> str:
     ts = m.get("started_at") or m.get("created_at")
     d = dt.datetime.fromtimestamp(ts)
     dur = int(m.get("duration") or 0) // 60
-    return f"{_ru_date(d).capitalize()}, {d:%H:%M} · {dur} мин"
+    duration = f"{dur} мин" if dur else "меньше минуты"
+    return f"{_ru_date(d).capitalize()}, {d:%H:%M} · {duration}"
 
 
 def _speakers(m: dict) -> list[str]:

@@ -35,7 +35,7 @@ COOKIE = "vm_auth"
 VIEW_COOKIE = "vm_viewer"
 COOKIE_DAYS = 30
 # Пути без входа: проверка живости для Docker/systemd и балансировщика.
-PUBLIC_PATHS = ("/healthz", "/login", "/api/session", "/static/auth.js", "/static/app.css", "/static/icon.svg")
+PUBLIC_PATHS = ("/healthz", "/login", "/api/session", "/api/local-session", "/static/auth.js", "/static/app.css", "/static/icon.svg")
 _UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -253,7 +253,7 @@ class _Guard:
             return await self.app(scope, receive, send)
 
         method = scope.get("method", "GET")
-        if (path in PUBLIC_PATHS and (path != "/api/session" or method == "POST")) or (path == "/metrics" and _metrics_token_ok(conn)):
+        if (path in PUBLIC_PATHS and (path not in ("/api/session", "/api/local-session") or method == "POST")) or (path == "/metrics" and _metrics_token_ok(conn)):
             return await self._serve(conn, scope, receive, send, cookie=False)
 
         ip = client_ip(conn)
@@ -266,7 +266,9 @@ class _Guard:
                                              "Слишком много попыток входа. Подождите 10 минут.")
                 log.warning("неверный пароль с %s", ip)
             if method == "GET" and "text/html" in conn.headers.get("accept", ""):
-                return await RedirectResponse("/login", status_code=303)(scope, receive, send)
+                from urllib.parse import quote
+                target = path if re.fullmatch(r'/m/[\w-]{1,80}|/help|/access|/settings', path) else ''
+                return await RedirectResponse("/login" + ('?next=' + quote(target, safe='') if target else ''), status_code=303)(scope, receive, send)
             if s.password:
                 return await self._reply(conn, scope, receive, send, 401, "Нужен пароль", {
                     "www-authenticate": 'Basic realm="VoiceMind Meet", charset="UTF-8"'})

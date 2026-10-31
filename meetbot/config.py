@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,6 +40,7 @@ class Settings:
     viewer_password: str = _env("VIEWER_PASSWORD", "")
     max_upload_bytes: int = int(_env("MAX_UPLOAD_BYTES", "536870912"))
     deployment_name: str = _env("DEPLOYMENT_NAME", "Рабочее пространство")[:100]
+    public_url: str = _env("PUBLIC_URL", "").strip().rstrip('/')
 
     # Явно перечисляйте доверенные серверы, в том числе внутренний Jitsi компании.
     allowed_hosts: tuple[str, ...] = field(default_factory=lambda: tuple(
@@ -79,6 +81,12 @@ class Settings:
     backup_key_file: Path = field(default_factory=lambda: Path(_env("BACKUP_KEY_FILE", str(ROOT / ".secrets" / "backup.key"))))
 
     def __post_init__(self):
+        if self.public_url:
+            url = urlsplit(self.public_url)
+            if (url.scheme != 'https' or not url.hostname or url.username or url.password or
+                url.path or url.query or url.fragment or any(c.isspace() for c in self.public_url) or
+                url.hostname in ('localhost', '127.0.0.1', '::1')):
+                raise ValueError('VM_PUBLIC_URL должен быть HTTPS-адресом установки без пути, пароля и параметров')
         if self.viewer_password and (not self.password or self.viewer_password == self.password):
             raise ValueError("VM_VIEWER_PASSWORD требует отдельный VM_PASSWORD и должен отличаться от него")
         if not 1 <= self.max_participants <= 200 or not 60 <= self.max_meeting_seconds <= 86400:
