@@ -8,5 +8,10 @@ backups*
 .runtime
 .env
 .env.*.local
+.env.team.tmp
+desktop/node_modules
+desktop/dist
+desktop/artifacts
+desktop/.cache
 __pycache__
 *.pyc

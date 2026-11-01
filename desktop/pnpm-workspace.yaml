@@ -1,0 +1,7 @@
+packages:
+  - '.'
+allowBuilds:
+  electron: true
+minimumReleaseAgeExclude:
+  - electron@45.2.1
+nodeLinker: hoisted

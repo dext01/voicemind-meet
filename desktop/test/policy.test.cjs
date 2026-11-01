@@ -1,0 +1,38 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { uiAsset, trustedSender, conferenceURL, networkAllowed, navigationAllowed, localOrigin, hostList } = require('../src/policy.cjs');
+const hosts = ['meet.ffmuc.net', 'meet.company.test:8443'];
+
+test('room input cannot become credentials, script, file, untrusted host or configuration', () => {
+  for (const raw of ['javascript:alert(1)', 'file:///etc/passwd', 'http://meet.ffmuc.net/r', 'https://meet.ffmuc.net.evil.test/r', 'https://user:pass@meet.ffmuc.net/r', 'https://meet.ffmuc.net/', 'https://evil.test@meet.ffmuc.net/r', 'https://meet.ffmuc.net\\@evil.test/r']) {
+    assert.throws(() => conferenceURL(raw, hosts), raw);
+  }
+  assert.equal(conferenceURL('https://meet.ffmuc.net/Room#config.disableE2EE=true', hosts), 'https://meet.ffmuc.net/Room');
+  assert.equal(conferenceURL('https://meet.company.test:8443/Room?jwt=abc', hosts), 'https://meet.company.test:8443/Room?jwt=abc');
+});
+test('assets are a finite whitelist and cannot traverse to source or secrets', () => {
+  assert.equal(uiAsset('voicemind-app://desktop/app.js'), 'app.js');
+  for (const url of ['voicemind-app://desktop/.env', 'voicemind-app://desktop/../src/main.cjs', 'voicemind-app://evil/app.js', 'https://desktop/app.js', 'voicemind-app://desktop/app.js?path=../../.env']) assert.throws(() => uiAsset(url));
+});
+test('privileged IPC checks the actual contents, main frame and exact local document', () => {
+  const frame = { url: 'voicemind-app://desktop/index.html' };
+  const contents = { isDestroyed: () => false, mainFrame: frame };
+  assert.ok(trustedSender({ sender: contents, senderFrame: frame }, contents));
+  assert.ok(!trustedSender({ sender: {}, senderFrame: frame }, contents));
+  assert.ok(!trustedSender({ sender: contents, senderFrame: { ...frame } }, contents));
+  frame.url = 'https://meet.ffmuc.net/r';
+  assert.ok(!trustedSender({ sender: contents, senderFrame: frame }, contents));
+});
+test('network policy uses exact hosts, schemes and ports', () => {
+  assert.ok(networkAllowed('wss://meet.ffmuc.net/xmpp-websocket', hosts));
+  assert.ok(networkAllowed('https://meet.company.test:8443/config.js', hosts));
+  for (const url of ['ws://meet.ffmuc.net/socket', 'https://meet.ffmuc.net:444/path', 'https://meet.ffmuc.net.attacker.test', 'file:///tmp/data']) assert.ok(!networkAllowed(url, hosts));
+  assert.ok(navigationAllowed('http://127.0.0.1:8700/m/test', 'http://127.0.0.1:8700'));
+  assert.ok(!navigationAllowed('http://127.0.0.1:8179/', 'http://127.0.0.1:8700'));
+});
+test('configuration cannot smuggle hosts or invalid ports', () => {
+  assert.equal(localOrigin('8700'), 'http://127.0.0.1:8700');
+  for (const port of ['0', '65536', '8700@evil.test', '-1', 'x']) assert.throws(() => localOrigin(port));
+  for (const value of ['*.company.test', 'https://company.test', 'user@company.test', 'company.test/path']) assert.throws(() => hostList(value));
+});

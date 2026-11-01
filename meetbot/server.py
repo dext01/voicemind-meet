@@ -224,6 +224,7 @@ async def logout(request: Request):
 async def session(request: Request):
     return {"role": "viewer" if security.auth_user(request) == "viewer" else "editor",
             "workspace": settings.deployment_name, "public_url": settings.public_url,
+            "local_inference": settings.inference_is_local,
             "allowed_hosts": settings.allowed_hosts,
             "limits": {"upload_bytes": settings.max_upload_bytes, "minutes": settings.max_meeting_seconds // 60,
                        "meetings": settings.max_meetings, "audio_days": settings.audio_retention_days,

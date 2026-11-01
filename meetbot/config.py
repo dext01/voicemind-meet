@@ -101,6 +101,19 @@ class Settings:
             raise ValueError("Некорректные параметры хранения/размера запроса")
 
     @property
+    def inference_is_local(self) -> bool:
+        """Desktop must distinguish a local API from actually local model endpoints."""
+        for value in (self.whisper_url, self.llm_url):
+            try:
+                endpoint = urlsplit(value)
+                if (endpoint.scheme not in ('http', 'https') or endpoint.username or endpoint.password or
+                        endpoint.hostname not in ('127.0.0.1', '::1', 'localhost')):
+                    return False
+            except ValueError:
+                return False
+        return True
+
+    @property
     def vad_model(self) -> Path:
         return self.models_dir / "silero_vad.onnx"
 

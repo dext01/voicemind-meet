@@ -138,3 +138,14 @@ def test_proxy_https_cookie_csrf_and_untrusted_forwarding(client):
         assert proxied.post('/api/session',json={'password':'editor-test'},headers=dict(headers,Origin='https://evil.test')).status_code==403
     with TestClient(wrapped,base_url='http://mac.tailabc.ts.net',client=('203.0.113.1',3000)) as remote:
         assert remote.post('/api/session',json={'password':'editor-test'},headers=headers).status_code==403
+
+
+@pytest.mark.parametrize('endpoint,expected',[
+    ('http://127.0.0.1:8179',True),('http://[::1]:8179',True),('http://localhost:8179',True),
+    ('https://ai.company.test',False),('http://127.0.0.1.evil.test:8179',False),
+    ('https://user:pass@127.0.0.1:8179',False),('file:///models',False)])
+def test_desktop_local_inference_is_derived_from_runtime_settings(client,monkeypatch,endpoint,expected):
+    c,cfg=client;login(c)
+    modified=dataclasses.replace(cfg,llm_url=endpoint)
+    monkeypatch.setattr(server,'settings',modified)
+    assert c.get('/api/session').json()['local_inference'] is expected
