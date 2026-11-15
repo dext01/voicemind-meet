@@ -4,6 +4,13 @@ const assert = require('node:assert/strict');
 const { uiAsset, trustedSender, conferenceURL, networkAllowed, navigationAllowed, isCallExit, localOrigin, hostList, createRoom } = require('../src/policy.cjs');
 const hosts = ['meet.ffmuc.net', 'meet.company.test:8443'];
 
+test('private server setup accepts only a complete HTTPS origin', () => {
+  const { privateServer } = require('../src/policy.cjs');
+  assert.equal(privateServer('https://192.168.1.10:8443'), '192.168.1.10:8443');
+  assert.equal(privateServer('https://meet.example.org/'), 'meet.example.org');
+  for (const url of ['http://meet.example.org', 'https://user:secret@meet.example.org', 'https://meet.example.org/room', 'https://meet.example.org/?token=x', 'https://meet.example.org/#config=x', 'javascript:alert(1)', 'file:///tmp/server']) assert.throws(() => privateServer(url));
+});
+
 test('only the call server landing page ends the desktop call flow', () => {
   const origin = 'https://meet.ffmuc.net';
   for (const url of [origin, origin + '/', origin + '/?lang=ru#home']) assert.ok(isCallExit(url, origin));

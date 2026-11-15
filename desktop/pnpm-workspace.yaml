@@ -2,6 +2,9 @@ packages:
   - '.'
 allowBuilds:
   electron: true
+  esbuild: true
+  '@jitsi/electron-sdk': false
+  '@jitsi/robotjs': false
 minimumReleaseAgeExclude:
   - electron@45.2.1
 nodeLinker: hoisted

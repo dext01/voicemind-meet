@@ -44,12 +44,12 @@ const { _electron } = require('playwright-core');
         app.setPath('userData', data.scratch);
         dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [data.runtime] });
       }, { scratch, runtime: live ? path.resolve(root, '..') : path.join(scratch, 'runtime') });
-      await page.locator('summary').click(); await page.locator('#choose-runtime').click();
+      await page.locator('#workspace summary').click(); await page.locator('#choose-runtime').click();
     }
     await page.waitForFunction(() => document.querySelector('#runtime-badge')?.textContent === 'Готово', undefined, { timeout: 20000 });
     assert.equal(await page.evaluate(() => typeof require), 'undefined');
     assert.equal(await page.evaluate(() => typeof process), 'undefined');
-    assert.deepEqual(await page.evaluate(() => Object.keys(window.voiceMind).sort()), ['chooseRuntime', 'copyInvitation', 'createRoom', 'openCall', 'openNotes', 'start', 'status']);
+    assert.deepEqual(await page.evaluate(() => Object.keys(window.voiceMind).sort()), ['addServer', 'chooseRuntime', 'copyInvitation', 'createRoom', 'openCall', 'openNotes', 'start', 'status']);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.screenshot({ path: path.join(artifacts, live ? 'desktop-live.png' : 'desktop-fixture.png') });
     await page.locator('#create-room').click();

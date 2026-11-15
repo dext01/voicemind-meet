@@ -62,3 +62,8 @@ $('#copy-invitation').onclick = event => invitation(event.currentTarget, async (
   await invoke(() => bridge.copyInvitation($('#room').value));
   $('#call-message').textContent = 'Ссылка скопирована. Отправьте её другу.';
 });
+
+$('#add-server').onclick = event => invitation(event.currentTarget, async () => {
+  render(await invoke(() => bridge.addServer($('#private-server').value)));
+  $('#call-message').textContent = 'Выберите добавленный сервер в списке перед созданием приглашения.';
+});

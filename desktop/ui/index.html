@@ -11,7 +11,7 @@
   <main>
     <header>
       <a class="brand" href="/index.html"><img src="/icon.svg" alt="">VoiceMind <b>Meet</b></a>
-      <span class="version">Тестовая версия 0.2.1</span>
+      <span class="version">Тестовая версия 0.3.0</span>
     </header>
     <section class="intro">
       <h1>Встретимся здесь.</h1>
@@ -26,6 +26,7 @@
         </div>
         <button id="create-room" type="button">Создать приглашение</button>
       </div>
+      <details><summary>Свой сервер</summary><p>Для уже настроенного Jitsi-сервера. Компьютер организатора должен быть доступен участникам по сети.</p><label for="private-server">HTTPS-адрес</label><input id="private-server" type="url" placeholder="https://meet.example.org"><button id="add-server" type="button">Добавить сервер</button></details>
       <form id="call-form">
         <label for="room">Приглашение</label>
         <input id="room" type="url" placeholder="https://meet.ffmuc.net/…" required maxlength="1500" autocomplete="off" spellcheck="false">

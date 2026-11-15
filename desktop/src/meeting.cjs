@@ -1,0 +1,163 @@
+'use strict';
+const { BrowserWindow, session, net, ipcMain, dialog, desktopCapturer, screen, systemPreferences, globalShortcut, powerMonitor } = require('electron');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { randomUUID } = require('node:crypto');
+const { APP_ORIGIN, uiAsset, networkAllowed, navigationAllowed } = require('./policy.cjs');
+const { RemoteInput } = require('./remote-input.cjs');
+const CALL_URL = APP_ORIGIN + '/call.html';
+const PICKER_URL = APP_ORIGIN + '/picker.html';
+function localUI(ses, origin) {
+  ses.protocol.handle('voicemind-app', async request => {
+    try {
+      if (request.method !== 'GET') return new Response('', { status: 405 });
+      const asset = uiAsset(request.url);
+      const response = await net.fetch(pathToFileURL(path.join(__dirname, '../ui', asset)).href);
+      const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }[path.extname(asset)];
+      const csp = `default-src 'none'; script-src 'self' ${origin || ''}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src ${origin || "'none'"}; connect-src 'none'; base-uri 'none'; form-action 'none'`;
+      return new Response(response.body, { headers: { 'Content-Type': mime, 'Content-Security-Policy': csp, 'X-Content-Type-Options': 'nosniff' } });
+    } catch { return new Response('Not found', { status: 404 }); }
+  });
+}
+function isSender(event, window, url) {
+  return Boolean(window && !window.isDestroyed() && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame && event.senderFrame.url === url);
+}
+async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, embedded = true }) {
+  const origin = new URL(room).origin;
+  const ses = session.fromPartition('vm-call-' + randomUUID());
+  localUI(ses, origin);
+  ses.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !(details.url.startsWith(APP_ORIGIN + '/') || networkAllowed(details.url, hosts)) }));
+  const initialURL = embedded ? CALL_URL : room + '#config.testing.electronUseGetDisplayMedia=true';
+  const window = secureWindow({ title: 'Звонок — VoiceMind Meet', webPreferences: { session: ses, ...(embedded ? { preload: path.join(__dirname, '../build/call-preload.cjs') } : {}) } });
+  window.once('ready-to-show', () => window.show());
+  const wc = window.webContents;
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  const navigate = (event, url) => {
+    if (!embedded && navigationAllowed(url, origin)) {
+      if (new URL(url).pathname === '/') { event.preventDefault(); window.close(); }
+      return;
+    }
+    if (event.isMainFrame !== false && url !== CALL_URL) event.preventDefault();
+  };
+  wc.on('will-navigate', navigate); wc.on('will-redirect', navigate);
+  wc.on('did-navigate-in-page', (_event, url, main) => { if (!embedded && main && navigationAllowed(url, origin) && new URL(url).pathname === '/') window.close(); });
+  if (!embedded) wc.on('dom-ready', () => {
+    wc.executeJavaScript(`(() => { let attempts = 0; const timer = setInterval(() => { const s = window.APP?.store; if (s?.getState()['features/base/settings']) { s.dispatch({ type: 'SETTINGS_UPDATED', settings: { localFlipX: false } }); clearInterval(timer); } else if (++attempts >= 120) clearInterval(timer); }, 250); })()`).catch(() => {});
+  });
+  wc.on('will-frame-navigate', event => {
+    if (!event.isMainFrame && !navigationAllowed(event.url, origin)) event.preventDefault();
+  });
+  wc.on('will-attach-webview', event => event.preventDefault());
+  window.on('page-title-updated', event => event.preventDefault());
+  ses.on('will-download', event => event.preventDefault());
+  let mediaAllowed = false, mediaPending = false, picker, selected, closing = false;
+  let robot;
+  // Loading the native module does not grant Accessibility or generate input.
+  try { robot = require('@jitsi/robotjs'); } catch { robot = null; }
+  const remote = new RemoteInput({
+    robot, source: () => selected,
+    point: p => process.platform === 'win32' ? screen.dipToScreenPoint(p) : p,
+    changed: active => { if (!window.isDestroyed()) window.setTitle(active ? 'УПРАВЛЕНИЕ РАЗРЕШЕНО — Ctrl/Cmd + Shift + Esc' : 'Звонок — VoiceMind Meet'); },
+    consent: async () => {
+      if (!robot || closing) return false;
+      if (process.platform === 'darwin' && !systemPreferences.isTrustedAccessibilityClient(false)) {
+        await dialog.showMessageBox(window, { message: 'Для управления нужно разрешение macOS', detail: 'Разрешите VoiceMind Meet в Системных настройках → Конфиденциальность и безопасность → Универсальный доступ, затем повторите запрос.', buttons: ['Понятно'] });
+        return false;
+      }
+      if (!shortcutRegistered) return false;
+      const { response } = await dialog.showMessageBox(window, { type: 'warning', title: 'Управление компьютером',
+        message: 'Разрешить участнику управлять мышью и клавиатурой?',
+        detail: `Доступ охватывает весь выбранный экран и приложения на нём, включая OneNote и другие документы. Сервер ${origin} участвует в доставке команд. Разрешайте только доверенному участнику. Отзыв — Ctrl/Cmd + Shift + Esc или кнопка «Отозвать управление».`,
+        buttons: ['Не разрешать', 'Разрешить до отзыва'], defaultId: 0, cancelId: 0 });
+      return response === 1 && !closing;
+    }
+  });
+  const revoke = () => remote.stop();
+  const shortcut = 'CommandOrControl+Shift+Escape';
+  const shortcutRegistered = globalShortcut.register(shortcut, revoke);
+  const timer = setInterval(() => remote.tick(), 1000);
+  powerMonitor.on('suspend', revoke); powerMonitor.on('lock-screen', revoke);
+  ses.setPermissionCheckHandler((contents, permission, requestingOrigin) => contents === wc && requestingOrigin === origin &&
+    ((permission === 'media' && mediaAllowed) || permission === 'display-capture'));
+  ses.setPermissionRequestHandler(async (contents, permission, callback, details) => {
+    if (contents !== wc || !navigationAllowed(details.requestingUrl || details.securityOrigin || '', origin)) return callback(false);
+    if (permission === 'display-capture') return callback(true); // Source is always chosen in our isolated picker below.
+    if (permission !== 'media' || mediaPending) return callback(false);
+    if (mediaAllowed || testMode) { mediaAllowed = true; return callback(true); }
+    mediaPending = true;
+    try {
+      const { response } = await dialog.showMessageBox(window, { message: 'Разрешить камеру и микрофон для этой встречи?', detail: origin, buttons: ['Не разрешать', 'Разрешить'], defaultId: 0, cancelId: 0 });
+      mediaAllowed = response === 1 && !closing; callback(mediaAllowed);
+    } catch { callback(false); } finally { mediaPending = false; }
+  });
+  ses.setDisplayMediaRequestHandler(async (request, callback) => {
+    if (picker || closing || !request.frame || request.frame.top !== wc.mainFrame || !navigationAllowed(request.frame.url, origin)) return callback({});
+    if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('screen') === 'denied') {
+      callback({});
+      await dialog.showMessageBox(window, { message: 'macOS не разрешила запись экрана', detail: 'Разрешите VoiceMind Meet в Системных настройках → Конфиденциальность и безопасность → Запись экрана. Затем полностью закройте и откройте приложение.', buttons: ['Понятно'] });
+      return;
+    }
+    let answered = false;
+    const finish = source => {
+      if (answered) return; answered = true;
+      if (source) {
+        revoke();
+        const display = screen.getAllDisplays().find(d => String(d.id) === source.display_id);
+        selected = source.id.startsWith('screen:') && display ? { id: source.id, bounds: display.bounds } : null;
+        callback({ video: source });
+      } else callback({});
+      if (picker && !picker.isDestroyed()) picker.destroy();
+      picker = null;
+    };
+    try {
+      // Reserve picker state before the asynchronous source enumeration.
+      picker = secureWindow({ title: 'Демонстрация экрана', width: 780, height: 650, parent: window, modal: true,
+        webPreferences: { session: ses, preload: path.join(__dirname, 'picker-preload.cjs') } });
+      picker.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      picker.webContents.on('will-navigate', event => event.preventDefault());
+      picker.on('closed', () => finish(null));
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 320, height: 180 } });
+      if (answered || closing) return finish(null);
+      const getSources = event => isSender(event, picker, PICKER_URL) ? sources.map(s => ({ id: s.id, name: s.name, thumbnail: s.thumbnail.toDataURL() })) : [];
+      const choose = (event, id) => { if (isSender(event, picker, PICKER_URL)) finish(sources.find(s => s.id === id)); };
+      ipcMain.handle('vm:screen-sources', getSources); ipcMain.on('vm:screen-choice', choose);
+      picker.once('closed', () => { ipcMain.removeHandler('vm:screen-sources'); ipcMain.removeListener('vm:screen-choice', choose); });
+      await picker.loadURL(PICKER_URL); if (picker && !picker.isDestroyed()) picker.show();
+    } catch { finish(null); }
+  });
+  const handlers = [];
+  const handle = (name, fn) => { ipcMain.handle(name, (event, ...args) => { if (!isSender(event, window, CALL_URL)) throw Error('Недоступно'); return fn(...args); }); handlers.push(() => ipcMain.removeHandler(name)); };
+  const on = (name, fn) => { const listener = (event, ...args) => { if (isSender(event, window, CALL_URL)) fn(...args); }; ipcMain.on(name, listener); handlers.push(() => ipcMain.removeListener(name, listener)); };
+  handle('vm:meeting-settings', () => ({ room }));
+  handle('vm:meeting-mirror', async value => {
+    if (typeof value !== 'boolean') return false;
+    const frame = embedded ? wc.mainFrame.frames.find(frame => navigationAllowed(frame.url, origin)) : wc.mainFrame;
+    if (!frame) return false;
+    try { return await frame.executeJavaScript(`(() => { const s = window.APP?.store; if (!s?.getState()['features/base/settings']) return false; s.dispatch({ type: 'SETTINGS_UPDATED', settings: { localFlipX: ${value} } }); return s.getState()['features/base/settings'].localFlipX === ${value}; })()`); } catch { return false; }
+  });
+  on('vm:meeting-close', () => window.close());
+  on('vm:meeting-revoke', revoke);
+  on('vm:meeting-sharing', sharing => { if (typeof sharing === 'boolean') { remote.heartbeat(sharing); if (!sharing) selected = null; } });
+  handle('jitsi-remotecontrol-start', id => remote.start(id));
+  on('jitsi-remotecontrol-stop', revoke);
+  on('jitsi-remotecontrol-event', event => remote.event(event));
+  wc.on('render-process-gone', revoke);
+  window.on('close', event => {
+    event.preventDefault(); if (closing) return;
+    closing = true; revoke(); if (picker && !picker.isDestroyed()) picker.close();
+    window.hide(); returnHome();
+    const timeout = setTimeout(() => { if (!window.isDestroyed()) window.destroy(); }, 2000);
+    const frame = embedded ? wc.mainFrame.frames.find(frame => navigationAllowed(frame.url, origin)) : wc.mainFrame;
+    Promise.resolve(frame?.executeJavaScript('window.APP?.conference?._room?.leave?.()')).catch(() => {}).finally(() => {
+      clearTimeout(timeout); if (!window.isDestroyed()) window.destroy();
+    });
+  });
+  window.once('closed', () => {
+    revoke(); clearInterval(timer); if (shortcutRegistered) globalShortcut.unregister(shortcut);
+    powerMonitor.removeListener('suspend', revoke); powerMonitor.removeListener('lock-screen', revoke);
+    handlers.forEach(remove => remove());
+  });
+  try { await window.loadURL(initialURL); } catch (error) { if (!window.isDestroyed()) window.destroy(); throw error; }
+  return window;
+}
+module.exports = { createMeeting, isSender };
