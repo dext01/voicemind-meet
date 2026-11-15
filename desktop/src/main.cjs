@@ -1,10 +1,10 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, protocol, net, dialog, session, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, net, dialog, session, Menu, clipboard } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
-const { APP_ORIGIN, uiAsset, trustedSender, conferenceURL, networkAllowed, navigationAllowed } = require('./policy.cjs');
+const { APP_ORIGIN, uiAsset, trustedSender, conferenceURL, createRoom, networkAllowed, navigationAllowed } = require('./policy.cjs');
 const { Runtime } = require('./runtime.cjs');
 
 const testMode = !app.isPackaged && process.env.VOICEMIND_DESKTOP_TEST === '1';
@@ -99,6 +99,21 @@ async function openCall(raw) {
   ses.on('will-download', event => event.preventDefault());
   const window = call = secureWindow({ title: 'Звонок — VoiceMind Meet', webPreferences: { session: ses } });
   hardenNavigation(window, next => navigationAllowed(next, origin));
+  let leaving = false;
+  window.on('close', event => {
+    event.preventDefault();
+    if (leaving) return;
+    leaving = true;
+    // Give Jitsi time to send the departure before destroying its WebSocket.
+    // A failed page or offline server must never prevent closing the call.
+    const timeout = setTimeout(() => { if (!window.isDestroyed()) window.destroy(); }, 2000);
+    window.webContents.executeJavaScript('window.APP?.conference?._room?.leave?.()')
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(timeout);
+        if (!window.isDestroyed()) window.destroy();
+      });
+  });
   window.on('closed', () => { if (call === window) call = null; });
   try { await window.loadURL(url); } catch { window.destroy(); throw new Error('Сервер звонков недоступен или использует неразрешённый адрес'); }
   return { opened: true, capture: 'not-integrated', encryption: 'not-verified' };
@@ -138,6 +153,12 @@ else {
     handle('vm:choose-runtime', chooseRuntime);
     handle('vm:notes', openNotes);
     handle('vm:call', openCall);
+    handle('vm:create-room', async host => createRoom(host, (await runtime.status()).hosts));
+    handle('vm:copy-invitation', async raw => {
+      const room = conferenceURL(raw, (await runtime.status()).hosts);
+      clipboard.writeText(room);
+      return { copied: true };
+    });
     Menu.setApplicationMenu(Menu.buildFromTemplate([
       { label: 'VoiceMind Meet', submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'quit' }] },
       { label: 'Правка', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },

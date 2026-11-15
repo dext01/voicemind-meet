@@ -65,7 +65,7 @@ class Runtime {
         root: config.root, workspace: session.workspace,
         whisper: health.whisper === true, llm: health.llm === true, browser: health.browser === true,
         busy: health.live + health.joining + health.processing, hosts: config.hosts,
-        encryption: 'not-verified', capture: 'not-integrated', version: '0.1.0' };
+        encryption: 'not-verified', capture: 'not-integrated', version: '0.2.0' };
     } catch (error) {
       return { connected: false, ready: false, root: this.root, message: error.message,
         hosts: this.config?.hosts || ['meet.ffmuc.net', 'meet.jit.si'], capture: 'not-integrated', encryption: 'not-verified' };

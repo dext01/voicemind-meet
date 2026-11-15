@@ -15,6 +15,6 @@ backups*/
 data-pilot/
 data-e2e*/
 .env.*.local
-desktop/node_modules/
+desktop/node_modules
 desktop/dist/
 desktop/artifacts/

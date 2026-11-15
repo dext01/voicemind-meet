@@ -12,7 +12,10 @@ function render(status) {
   $('#runtime-path').textContent = status.root || 'Каталог ядра пока не выбран';
   $('#open-notes').disabled = !status.notes_available;
   $('#start-runtime').hidden = status.connected || !status.root;
-  $('#allowed-hosts').textContent = 'Разрешённые серверы: ' + status.hosts.join(', ');
+  const server = $('#server');
+  const selected = server.value;
+  server.replaceChildren(...status.hosts.map(host => new Option(host, host)));
+  if (status.hosts.includes(selected)) server.value = selected;
 }
 async function refresh() {
   if (pending) return;
@@ -38,3 +41,24 @@ $('#call-form').onsubmit = async e => {
   finally { button.disabled = false; }
 };
 refresh(); setInterval(refresh, 15000);
+
+async function invitation(button, action) {
+  button.disabled = true;
+  $('#call-error').hidden = true;
+  try {
+    await action();
+  } catch (error) {
+    $('#call-error').textContent = error.message;
+    $('#call-error').hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+}
+$('#create-room').onclick = event => invitation(event.currentTarget, async () => {
+  $('#room').value = await invoke(() => bridge.createRoom($('#server').value));
+  $('#call-message').textContent = 'Приглашение готово. Скопируйте ссылку другу и войдите во встречу.';
+});
+$('#copy-invitation').onclick = event => invitation(event.currentTarget, async () => {
+  await invoke(() => bridge.copyInvitation($('#room').value));
+  $('#call-message').textContent = 'Ссылка скопирована. Отправьте её другу.';
+});

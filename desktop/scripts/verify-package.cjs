@@ -4,8 +4,9 @@ const path = require('node:path');
 const fs = require('node:fs');
 (async () => {
   const { listPackage } = await import('@electron/asar');
-  const bundle = path.resolve(__dirname, '../dist/VoiceMind Meet-darwin-arm64/VoiceMind Meet.app');
-  const archive = path.join(bundle, 'Contents/Resources/app.asar');
+  const bundle = process.argv[2] ? path.resolve(process.argv[2])
+    : path.resolve(__dirname, '../dist/VoiceMind Meet-darwin-arm64/VoiceMind Meet.app');
+  const archive = path.join(bundle, bundle.endsWith('.app') ? 'Contents/Resources/app.asar' : 'resources/app.asar');
   const files = listPackage(archive);
   const forbidden = files.filter(name => /(^|\/)(\.env|\.secrets|models|data-pilot|node_modules|artifacts|test)(\/|$)/.test(name));
   if (forbidden.length) throw new Error('Unexpected package contents: ' + forbidden.join(', '));

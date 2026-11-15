@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { uiAsset, trustedSender, conferenceURL, networkAllowed, navigationAllowed, localOrigin, hostList } = require('../src/policy.cjs');
+const { uiAsset, trustedSender, conferenceURL, networkAllowed, navigationAllowed, localOrigin, hostList, createRoom } = require('../src/policy.cjs');
 const hosts = ['meet.ffmuc.net', 'meet.company.test:8443'];
 
 test('room input cannot become credentials, script, file, untrusted host or configuration', () => {
@@ -35,4 +35,15 @@ test('configuration cannot smuggle hosts or invalid ports', () => {
   assert.equal(localOrigin('8700'), 'http://127.0.0.1:8700');
   for (const port of ['0', '65536', '8700@evil.test', '-1', 'x']) assert.throws(() => localOrigin(port));
   for (const value of ['*.company.test', 'https://company.test', 'user@company.test', 'company.test/path']) assert.throws(() => hostList(value));
+});
+
+test('invitations have random room IDs and only approved hosts', () => {
+  const first = createRoom(hosts[0], hosts);
+  const second = createRoom(hosts[0], hosts);
+  assert.match(first, /^https:\/\/meet\.ffmuc\.net\/VoiceMind-[a-f0-9]{32}$/);
+  assert.notEqual(first, second);
+  assert.equal(conferenceURL(first, hosts), first);
+  for (const host of ['evil.test', 'meet.ffmuc.net/path', undefined]) {
+    assert.throws(() => createRoom(host, hosts));
+  }
 });
