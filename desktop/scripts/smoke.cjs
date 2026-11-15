@@ -34,7 +34,8 @@ const { _electron } = require('playwright-core');
     const env = { ...process.env, VOICEMIND_DESKTOP_TEST: '1', VOICEMIND_DESKTOP_DATA: scratch };
     delete env.ELECTRON_RUN_AS_NODE;
     const binary = process.env.VM_TEST_EXECUTABLE || (packaged ? path.join(root, 'dist/VoiceMind Meet-darwin-arm64/VoiceMind Meet.app/Contents/MacOS/VoiceMind Meet') : require('electron'));
-    application = await _electron.launch({ executablePath: binary, args: packaged ? [] : [root], env });
+    application = await _electron.launch({ executablePath: binary, args: packaged ? [`--user-data-dir=${scratch}`] : [root], env });
+    assert.equal(await fs.realpath(await application.evaluate(({ app }) => app.getPath('userData'))), await fs.realpath(scratch));
     const page = await application.firstWindow(); const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     if (packaged) {

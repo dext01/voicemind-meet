@@ -19,6 +19,9 @@
 Пересобраны macOS arm64/x64 и Windows x64. Проверен состав всех пакетов и smoke
 готового Apple Silicon приложения. Windows runtime по-прежнему не проверен.
 ZIP 0.2.1 поставляются отдельно от 0.2.0; контрольные суммы находятся рядом.
+Packaged smoke теперь передаёт отдельный user-data-dir при запуске и проверяет
+его канонический путь. Иначе уже открытый пользовательский экземпляр забирал
+single-instance lock и тестовый процесс завершался до проверки интерфейса.
 
 Перехват навигации опирается на
 [Electron webContents events](https://www.electronjs.org/docs/latest/api/web-contents).
