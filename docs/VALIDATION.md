@@ -110,3 +110,35 @@ Tailscale Serve **не развёрнут** на этом Mac: требуетс�
 затем проверка со второго устройства. Подготовленный помощник не считается
 подтверждением удалённой доступности. Публичные созвоны и работа моделей в этом
 обновлении заново не измерялись — результаты выше относятся к предыдущему прогону.
+
+
+## Самостоятельный репозиторий — 15.11.2026
+
+- Python baseline перед правками — 128 passed, 2 skipped. После правок — 143 passed,
+  2 skipped. Пропуски относятся к системному TTS. Есть предупреждение Starlette
+  о будущей замене httpx в TestClient.
+- 11 новых регрессионных случаев сначала воспроизведены как падающие. Ещё четыре
+  защищают сохранение исходного срока. Проверяется повторная проверка и загрузка истории.
+- Desktop unit — 11/11. Первый запуск получил EPERM от sandbox для localhost,
+  повтор с расширенным доступом успешен.
+- Electron smoke успешен — изоляция renderer, ограниченный bridge, отклонение
+  чужого хоста, отдельное окно протоколов, отсутствие горизонтального переполнения.
+- compileall, bash -n, Compose config и git diff --check успешны.
+- Python-окружение и desktop-зависимости переиспользованы из соседнего meet.
+  Чистая установка и Docker image build в этом этапе не проверялись.
+- Реальный локальный LLM-прогон и отрицательный эксперимент описаны в RESEARCH.md.
+  Аудиовход и живой Jitsi в этом этапе не прогонялись.
+
+Команды из корня нового репозитория
+
+```sh
+../meet/.venv/bin/python -m pytest -q
+../meet/.venv/bin/python -m compileall -q meetbot scripts tools
+bash -n scripts/*.sh
+VM_PASSWORD=ci-validation docker compose config --quiet
+node --test desktop/test/*.test.cjs
+NODE_PATH=../meet/desktop/node_modules node desktop/scripts/smoke.cjs
+../meet/.venv/bin/python tools/check_notes_grounding.py
+```
+
+Для NODE_PATH в конкретной проверке использован абсолютный путь к node_modules.

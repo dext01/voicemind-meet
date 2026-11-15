@@ -151,8 +151,14 @@ class NotesWriter:
             try:
                 r = await self._client.post(self.base_url + "/v1/chat/completions", json=body, timeout=timeout)
                 r.raise_for_status()
-                return json.loads(r.json()["choices"][0]["message"]["content"])
-            except (httpx.HTTPError, json.JSONDecodeError, KeyError) as e:
+                choice = r.json()["choices"][0]
+                if choice.get("finish_reason") not in (None, "stop"):
+                    raise ValueError("Модель не завершила протокол")
+                result = json.loads(choice["message"]["content"])
+                if not isinstance(result, dict):
+                    raise ValueError("Модель вернула протокол неверного формата")
+                return result
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
                 if attempt == 1:
                     raise
                 log.warning("протокол: повтор без кэша промпта (%s)", type(e).__name__)
@@ -310,7 +316,6 @@ def _clean_list(items: list) -> list[str]:
 
 
 def polish(notes: dict, participants: list[str], date: dt.datetime) -> dict:
-    today = date.date() if isinstance(date, dt.datetime) else date
     questions = _clean_list(notes.get("open_questions"))
     tasks = []
     for a in notes.get("action_items") or []:
@@ -325,7 +330,7 @@ def polish(notes: dict, participants: list[str], date: dt.datetime) -> dict:
         tw = _words(task)
         if any(tw and len(tw & _words(q)) >= max(2, (len(tw) * 3 + 4) // 5) for q in questions):
             continue
-        tasks.append({"task": task[0].upper() + task[1:], "owner": owner, "due": resolve_due(due, today),
+        tasks.append({"task": task[0].upper() + task[1:], "owner": owner, "due": due,
                       **({"quote": str(a.get("quote", "")), "source_segment_ids": a.get("source_segment_ids", [])}
                          if "quote" in a else {})})
     topics = []

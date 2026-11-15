@@ -217,7 +217,9 @@ class Meeting:
                     s["text"] = text
                     s["edited"] = True
                     self.revision += 1
-                    if self.notes: self.notes["review_status"] = "draft"
+                    if self.notes:
+                        self.notes["review_status"] = "draft"
+                        self.verify_sources(self.notes)
                     self.emit({"type": "segment_update", "segment": s})
                     self.save_soon(0.1)
                 return s
@@ -226,21 +228,39 @@ class Meeting:
     def verify_sources(self, notes, segments=None, strict=False):
         segments = self.segments if segments is None else segments
         names = self.names()
-        by_id = {s["id"]: s for s in segments}
+        ordered = sorted(segments, key=lambda segment: segment["start"])
+        by_id = {segment["id"]: segment for segment in ordered}
+        positions = {segment["id"]: index for index, segment in enumerate(ordered)}
         for task in notes.get("action_items", []):
-            if strict and task.get("owner") not in names.values(): task["owner"] = ""
-            if "quote" not in task and not task.get("source_segment_ids"): continue
-            ids = [i for i in task.get("source_segment_ids", []) if i in by_id]
-            task["source_segment_ids"] = ids
-            quote_text = task.get("quote", "").strip('«»" ')
-            for i in ids:
-                label = names.get(by_id[i]["speaker_id"], "") + ":"
+            if strict and task.get("owner") not in names.values():
+                task["owner"] = ""
+            if not any(key in task for key in ("quote", "source_segment_ids", "source_checked")):
+                continue
+            task["source_checked"] = False
+            raw_ids = task.get("source_segment_ids") or []
+            if not isinstance(raw_ids, list):
+                raw_ids = []
+            ids = [sid for sid in raw_ids if type(sid) is int and sid in by_id]
+            task["source_segment_ids"] = ids if len(ids) == len(raw_ids) else []
+            quote_text = str(task.get("quote") or "").strip('«»" ')
+            for sid in ids:
+                label = names.get(by_id[sid]["speaker_id"], "") + ":"
                 if quote_text.casefold().startswith(label.casefold()):
                     quote_text = quote_text[len(label):].strip()
                     break
-            task["quote"] = quote_text
+            if "quote" in task:
+                task["quote"] = quote_text
+            # A quote must come from a continuous turn, in transcript order.
+            # Never manufacture evidence by joining distant or reordered utterances.
+            if not ids or len(ids) != len(raw_ids):
+                continue
+            indices = [positions[sid] for sid in ids]
+            contiguous = indices == list(range(indices[0], indices[0] + len(indices)))
+            same_speaker = len({by_id[sid]["speaker_id"] for sid in ids}) == 1
+            if not contiguous or not same_speaker:
+                continue
             quote = " ".join(quote_text.casefold().split())
-            source = " ".join(by_id[i]["text"] for i in ids).casefold()
+            source = " ".join(by_id[sid]["text"] for sid in ids).casefold()
             task["source_checked"] = bool(quote and quote in " ".join(source.split()))
 
     def set_notes(self, notes: dict) -> dict:
@@ -757,6 +777,8 @@ class Meeting:
                            "end": stop, "status": "error", "error": "Хвост аудио после перезапуска"}
                     self.jobs.append(job); self.failures.append(dict(job)); start = stop
         self.notes = d.get("notes")
+        if self.notes:
+            self.verify_sources(self.notes)
         self.notes_status = "ready" if self.notes else "none"
         self.notes_at = d.get("notes_at")
         self._seq = d.get("seq", len(self.segments))

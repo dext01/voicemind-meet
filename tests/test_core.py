@@ -79,7 +79,7 @@ def test_polish_matches_owner_and_dedupes():
     assert n["title"] == "Планёрка"
     assert n["decisions"] == ["Решили"]
     assert n["topics"][0]["points"] == ["А"]
-    assert n["action_items"] == [{"task": "Сделать отчёт", "owner": "Игорь Петров", "due": "до пятницы (пт, 23 окт)"}]
+    assert n["action_items"] == [{"task": "Сделать отчёт", "owner": "Игорь Петров", "due": "до пятницы"}]
 
 
 def test_transcript_lines_merge_same_speaker():
