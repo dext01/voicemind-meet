@@ -1,0 +1,1446 @@
+From 9cde0f2809e461953df79fb7966f8ec43d887448 Mon Sep 17 00:00:00 2001
+From: Stepan <nskyu2019@gmail.com>
+Date: Tue, 20 Oct 2026 20:33:19 +0700
+Subject: [PATCH] =?UTF-8?q?WIP=20=D1=80=D0=B0=D0=B7=D0=B2=D1=91=D1=80?=
+ =?UTF-8?q?=D1=82=D1=8B=D0=B2=D0=B0=D0=BD=D0=B8=D0=B5:=20ops.py,=20securit?=
+ =?UTF-8?q?y.py=20=E2=80=94=20=D0=B7=D0=B4=D0=BE=D1=80=D0=BE=D0=B2=D1=8C?=
+ =?UTF-8?q?=D0=B5,=20=D0=BC=D0=B5=D1=82=D1=80=D0=B8=D0=BA=D0=B8,=20=D0=B1?=
+ =?UTF-8?q?=D0=B5=D0=BB=D1=8B=D0=B9=20=D1=81=D0=BF=D0=B8=D1=81=D0=BE=D0=BA?=
+ =?UTF-8?q?=20=D1=85=D0=BE=D1=81=D1=82=D0=BE=D0=B2,=20=D1=85=D1=80=D0=B0?=
+ =?UTF-8?q?=D0=BD=D0=B5=D0=BD=D0=B8=D0=B5=20(=D0=BD=D0=B5=20=D0=BF=D0=BE?=
+ =?UTF-8?q?=D0=B4=D0=BA=D0=BB=D1=8E=D1=87=D0=B5=D0=BD=D0=BE=20=D1=86=D0=B5?=
+ =?UTF-8?q?=D0=BB=D0=B8=D0=BA=D0=BE=D0=BC)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Работа агента остановлена на середине; тесты проходят.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ meetbot/config.py   |  41 +++++
+ meetbot/meeting.py  |   2 +
+ meetbot/ops.py      | 351 ++++++++++++++++++++++++++++++++++++
+ meetbot/security.py | 422 ++++++++++++++++++++++++++++++++++++++++++++
+ meetbot/server.py   |  80 ++++-----
+ tests/test_ops.py   | 380 +++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 1231 insertions(+), 45 deletions(-)
+ create mode 100644 meetbot/ops.py
+ create mode 100644 meetbot/security.py
+ create mode 100644 tests/test_ops.py
+
+diff --git a/meetbot/config.py b/meetbot/config.py
+index 076be2b..4662c4d 100644
+--- a/meetbot/config.py
++++ b/meetbot/config.py
+@@ -13,6 +13,12 @@ def _env(name: str, default: str) -> str:
+     return os.environ.get(f"VM_{name}", default)
+ 
+ 
++def _list(name: str, default: str = "") -> tuple[str, ...]:
++    """Список через запятую или пробел: «a.ru, b.ru» → ("a.ru", "b.ru")."""
++    raw = _env(name, default).replace(",", " ")
++    return tuple(x.strip() for x in raw.split() if x.strip())
++
++
+ @dataclass(frozen=True)
+ class Settings:
+     data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR", str(ROOT / "data"))))
+@@ -45,6 +51,41 @@ class Settings:
+     # Протокол
+     llm_ctx_tokens: int = int(_env("LLM_CTX", "32768"))
+ 
++    # --- Эксплуатация и безопасность (meetbot/security.py, meetbot/ops.py) ---
++    # В какие Jitsi боту можно ходить: «meet.company.ru, *.company.ru». Пусто — куда угодно
++    # (годится только для своей машины). «*» — явно разрешить любой адрес.
++    allowed_hosts: tuple[str, ...] = field(default_factory=lambda: _list("ALLOWED_HOSTS"))
++    # Вход через SSO компании: обратный прокси проверяет пользователя и передаёт его имя
++    # в этом заголовке (например X-Forwarded-User или Remote-User). Заголовку верим только
++    # от адресов из TRUSTED_PROXIES.
++    auth_header: str = _env("AUTH_HEADER", "").strip()
++    # Адреса обратных прокси (IP или подсети через запятую): от них принимаются
++    # X-Forwarded-For, X-Forwarded-Proto и заголовок AUTH_HEADER.
++    trusted_proxies: tuple[str, ...] = field(
++        default_factory=lambda: _list("TRUSTED_PROXIES", "127.0.0.1,::1"))
++    # Флаг Secure у cookie входа: auto — когда запрос пришёл по HTTPS (в том числе через прокси),
++    # 1 — всегда, 0 — никогда.
++    cookie_secure: str = _env("COOKIE_SECURE", "auto").strip().lower()
++    # Токен для Prometheus: «Authorization: Bearer <токен>» открывает только /metrics.
++    metrics_token: str = _env("METRICS_TOKEN", "")
++    # Сколько встреч бот ведёт одновременно (0 — без ограничения). Распознавание одно
++    # на сервер, поэтому лишние встречи замедлят все остальные.
++    max_meetings: int = int(_env("MAX_MEETINGS", "4"))
++    # Сколько новых встреч можно создать с одного адреса за минуту.
++    create_per_minute: int = int(_env("CREATE_PER_MINUTE", "10"))
++    # Предел размера тела запроса, байт.
++    max_body: int = int(_env("MAX_BODY", "65536"))
++    # Хранение: через сколько дней удалять встречи целиком и отдельно звук (0 — не удалять).
++    retention_days: float = float(_env("RETENTION_DAYS", "0"))
++    audio_retention_days: float = float(_env("AUDIO_RETENTION_DAYS", "0"))
++    # 0 — не сохранять звук участников на диск вообще (останутся только текст и протокол).
++    keep_audio: bool = _env("KEEP_AUDIO", "1") != "0"
++    # Журнал: text или json (одна строка JSON на запись — для Loki/ELK), и уровень.
++    log_format: str = _env("LOG_FORMAT", "text").strip().lower()
++    log_level: str = _env("LOG_LEVEL", "INFO").strip().upper()
++    # Сколько секунд при остановке сервера ждать, пока встречи допишут протокол.
++    shutdown_timeout: float = float(_env("SHUTDOWN_TIMEOUT", "150"))
++
+     @property
+     def vad_model(self) -> Path:
+         return self.models_dir / "silero_vad.onnx"
+diff --git a/meetbot/meeting.py b/meetbot/meeting.py
+index 5cffa70..f662503 100644
+--- a/meetbot/meeting.py
++++ b/meetbot/meeting.py
+@@ -62,6 +62,8 @@ class _Track:
+         self.seg.feed(t, pcm)
+ 
+     def _record(self, t: float, pcm: np.ndarray) -> None:
++        if not settings.keep_audio:             # VM_KEEP_AUDIO=0: звук на диск не пишем
++            return
+         if self._wav is None:
+             path = self.m.dir / "audio" / f"{self.pid}.wav"
+             path.parent.mkdir(parents=True, exist_ok=True)
+diff --git a/meetbot/ops.py b/meetbot/ops.py
+new file mode 100644
+index 0000000..84d32ee
+--- /dev/null
++++ b/meetbot/ops.py
+@@ -0,0 +1,351 @@
++"""Эксплуатация: журнал, проверка здоровья, метрики Prometheus, срок хранения, остановка.
++
++Здесь нет логики встреч — только то, что нужно администратору сервера.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextvars
++import datetime as dt
++import json
++import logging
++import os
++import re
++import shutil
++import sys
++import time
++from pathlib import Path
++from typing import Iterable
++
++from . import config
++
++log = logging.getLogger("meetbot.ops")
++
++STARTED = time.time()
++# id встречи, к которой относится текущая запись журнала (наследуется задачами asyncio).
++meeting_id: contextvars.ContextVar[str] = contextvars.ContextVar("meeting_id", default="")
++_MEETING_PATH = re.compile(r"^/(?:api/meetings|m)/([\w-]{6,64})")
++
++
++def _s():
++    return config.settings
++
++
++# --- журнал ---------------------------------------------------------------------------
++
++# Секреты, которые не должны попасть в журнал: токены Jitsi в ссылках, пароли, заголовки.
++_SECRETS = [
++    (re.compile(r"(?i)\b(jwt|token|access_token|password|passwd|pwd|secret|key)=([^&\s#\"']+)"), r"\1=***"),
++    (re.compile(r"(?i)\b(authorization:\s*(?:basic|bearer))\s+[^\s\"']+"), r"\1 ***"),
++    (re.compile(r"(?i)(#[^ ]*?\b(?:jwt|token)=)[^&\s\"']+"), r"\1***"),
++]
++
++
++def redact(text: str) -> str:
++    for rx, repl in _SECRETS:
++        text = rx.sub(repl, text)
++    return text
++
++
++class _Context(logging.Filter):
++    def filter(self, record: logging.LogRecord) -> bool:
++        if not hasattr(record, "meeting"):
++            record.meeting = meeting_id.get()
++        try:
++            msg = record.getMessage()
++        except Exception:
++            return True
++        clean = redact(msg)
++        if clean != msg or record.args:
++            record.msg, record.args = clean, None
++        return True
++
++
++class _Quiet(logging.Filter):
++    """Не засорять журнал опросами здоровья (Docker дёргает /healthz каждые 15 с)."""
++
++    def filter(self, record: logging.LogRecord) -> bool:
++        return not (record.name == "uvicorn.access" and ("/healthz" in str(record.args or record.msg)
++                                                         or "/metrics" in str(record.args or record.msg)))
++
++
++class JsonFormatter(logging.Formatter):
++    def format(self, record: logging.LogRecord) -> str:
++        d = {
++            "ts": dt.datetime.fromtimestamp(record.created, dt.timezone.utc).isoformat(timespec="milliseconds"),
++            "level": record.levelname.lower(),
++            "logger": record.name,
++            "msg": record.getMessage(),
++        }
++        if getattr(record, "meeting", ""):
++            d["meeting"] = record.meeting
++        if record.exc_info:
++            d["exc"] = redact(self.formatException(record.exc_info))
++        return json.dumps(d, ensure_ascii=False)
++
++
++class TextFormatter(logging.Formatter):
++    def format(self, record: logging.LogRecord) -> str:
++        base = super().format(record)
++        m = getattr(record, "meeting", "")
++        return f"{base} [{m}]" if m else base
++
++
++_configured = False
++
++
++def setup_logging() -> None:
++    """Один обработчик на корневой логгер; uvicorn пишет через него же."""
++    global _configured
++    if _configured:
++        return
++    _configured = True
++    s = _s()
++    h = logging.StreamHandler(sys.stderr)
++    h.addFilter(_Context())
++    h.addFilter(_Quiet())
++    if s.log_format == "json":
++        h.setFormatter(JsonFormatter())
++    else:
++        h.setFormatter(TextFormatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
++    root = logging.getLogger()
++    for old in list(root.handlers):
++        root.removeHandler(old)
++    root.addHandler(h)
++    root.setLevel(getattr(logging, s.log_level, logging.INFO))
++    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
++        lg = logging.getLogger(name)
++        lg.handlers.clear()
++        lg.propagate = True
++    logging.getLogger("httpx").setLevel(logging.WARNING)
++
++
++def bind_meeting_from_path(path: str) -> None:
++    m = _MEETING_PATH.match(path)
++    if m:
++        meeting_id.set(m.group(1))
++
++
++# --- данные на диске ---------------------------------------------------------------------
++
++def secure_data_dir() -> None:
++    """Встречи — персональные данные: файлы доступны только пользователю сервиса."""
++    os.umask(0o077)
++    d = _s().data_dir
++    d.mkdir(parents=True, exist_ok=True)
++    (d / "meetings").mkdir(parents=True, exist_ok=True)
++    for p in (d, d / "meetings"):
++        try:
++            os.chmod(p, 0o700)
++        except OSError as e:
++            log.warning("не удалось закрыть доступ к %s: %s", p, e)
++
++
++def disk_free(path: Path) -> int:
++    try:
++        return shutil.disk_usage(path).free
++    except OSError:
++        return -1
++
++
++def _rss_bytes() -> int:
++    try:
++        with open("/proc/self/statm") as f:
++            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
++    except (OSError, ValueError, IndexError):
++        import resource
++        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss      # macOS: байты, пик
++        return rss if sys.platform == "darwin" else rss * 1024
++
++
++# --- здоровье -----------------------------------------------------------------------------
++
++DISK_LOW = 2 * 1024 ** 3          # меньше 2 ГБ — предупреждение: звук пишется ~1,9 МБ/мин на человека
++
++
++async def health(state) -> dict:
++    """/api/health: модели, очередь, встречи, диск. Ключи whisper/llm/queue/live читает интерфейс."""
++    s = _s()
++    w, l = await asyncio.gather(state.asr.health(), state.notes.health())
++    free = disk_free(s.data_dir)
++    live = sum(1 for m in state.meetings.values() if m.status == "live")
++    vad = s.vad_model.exists()
++    ok = w and l and vad and (free < 0 or free > DISK_LOW)
++    return {
++        "status": "ok" if ok else "degraded",
++        "whisper": w, "llm": l, "vad_model": vad,
++        "queue": state.asr.pending(),
++        "live": live,
++        "joining": sum(1 for m in state.meetings.values() if m.status == "joining"),
++        "processing": sum(1 for m in state.meetings.values() if m.status == "processing"),
++        "max_meetings": s.max_meetings,
++        "meetings": len(state.meetings),
++        "disk_free_gb": round(free / 1024 ** 3, 1) if free >= 0 else None,
++        "uptime": round(time.time() - STARTED),
++    }
++
++
++# --- метрики -----------------------------------------------------------------------------
++
++_seen_segments: dict[str, int] = {}
++_seen_notes: dict[str, float] = {}
++_counters = {"utterances": 0, "notes": 0, "notes_seconds": 0.0}
++
++
++def _quantile(xs: list[float], q: float) -> float:
++    if not xs:
++        return 0.0
++    xs = sorted(xs)
++    return xs[min(len(xs) - 1, int(q * len(xs)))]
++
++
++def _update_counters(meetings: Iterable) -> None:
++    """Счётчики считаем по самим встречам, без вмешательства в их код:
++    прирост реплик с прошлого опроса и новые протоколы с момента запуска."""
++    for m in meetings:
++        n = len(m.segments)
++        prev = _seen_segments.get(m.id)
++        if prev is None:
++            # Встречи, загруженные с диска при запуске, — не новые реплики.
++            prev = n if (m.created_at or 0) < STARTED else 0
++        if n > prev:
++            _counters["utterances"] += n - prev
++        _seen_segments[m.id] = max(n, prev)
++        at = m.notes_at or 0
++        if m.notes and at >= STARTED and _seen_notes.get(m.id) != at:
++            _seen_notes[m.id] = at
++            _counters["notes"] += 1
++            _counters["notes_seconds"] += float(m.notes.get("generated_in") or 0)
++
++
++async def metrics(state) -> str:
++    s = _s()
++    ms = list(state.meetings.values())
++    _update_counters(ms)
++    w, l = await asyncio.gather(state.asr.health(), state.notes.health())
++    by_status: dict[str, int] = {}
++    for m in ms:
++        by_status[m.status] = by_status.get(m.status, 0) + 1
++    lags = [x for m in ms if m.status == "live" for x in m.latencies[-200:]]
++    last_notes = max((m for m in ms if m.notes_at), key=lambda m: m.notes_at, default=None)
++    out: list[str] = []
++
++    def metric(name: str, kind: str, help_: str, samples: list[tuple[str, float]]):
++        out.append(f"# HELP {name} {help_}")
++        out.append(f"# TYPE {name} {kind}")
++        for labels, v in samples:
++            out.append(f"{name}{labels} {v:.6g}" if isinstance(v, float) else f"{name}{labels} {v}")
++
++    metric("vm_up", "gauge", "Model servers reachable (1/0).",
++           [('{model="whisper"}', int(w)), ('{model="llm"}', int(l))])
++    metric("vm_meetings", "gauge", "Meetings by status.",
++           [(f'{{status="{k}"}}', v) for k, v in sorted(by_status.items())] or [('{status="live"}', 0)])
++    metric("vm_meetings_live", "gauge", "Meetings the bot is in right now.", [("", by_status.get("live", 0))])
++    metric("vm_participants_live", "gauge", "People present in live meetings.",
++           [("", sum(1 for m in ms if m.status == "live" for p in m.participants.values() if p.left_at is None))])
++    metric("vm_utterances_total", "counter", "Recognised utterances since start.", [("", _counters["utterances"])])
++    metric("vm_asr_queue", "gauge", "Final utterances waiting for whisper.", [("", state.asr.pending())])
++    metric("vm_asr_lag_seconds", "gauge",
++           "Delay from end of phrase to text, last 200 per live meeting.",
++           [('{quantile="0.5"}', float(_quantile(lags, 0.5))), ('{quantile="0.9"}', float(_quantile(lags, 0.9))),
++            ('{quantile="1"}', float(max(lags, default=0.0)))])
++    metric("vm_whisper_busy_seconds_total", "counter", "Time whisper-server spent recognising.",
++           [("", float(getattr(state.asr, "busy_seconds", 0.0)))])
++    metric("vm_whisper_audio_seconds_total", "counter", "Audio sent to whisper-server.",
++           [("", float(getattr(state.asr, "audio_seconds", 0.0)))])
++    metric("vm_notes_total", "counter", "Notes generated since start.", [("", _counters["notes"])])
++    metric("vm_notes_seconds_total", "counter", "Time spent generating notes.",
++           [("", float(_counters["notes_seconds"]))])
++    metric("vm_notes_last_seconds", "gauge", "Duration of the latest notes generation.",
++           [("", float((last_notes.notes or {}).get("generated_in") or 0) if last_notes else 0.0)])
++    metric("vm_disk_free_bytes", "gauge", "Free space where meetings are stored.",
++           [("", disk_free(s.data_dir))])
++    metric("vm_process_resident_bytes", "gauge", "RSS of the Python process (Chromium not included).",
++           [("", _rss_bytes())])
++    metric("vm_start_time_seconds", "gauge", "Process start time.", [("", float(int(STARTED)))])
++    return "\n".join(out) + "\n"
++
++
++# --- срок хранения ---------------------------------------------------------------------------
++
++def _age_days(m, now: float) -> float:
++    return (now - (m.ended_at or m.created_at or now)) / 86400
++
++
++def apply_retention(meetings: dict, now: float | None = None) -> tuple[int, int]:
++    """Удаляет встречи старше VM_RETENTION_DAYS и звук старше VM_AUDIO_RETENTION_DAYS.
++    Идущие и обрабатываемые встречи не трогает. Возвращает (встреч, папок со звуком)."""
++    s = _s()
++    now = time.time() if now is None else now
++    gone = audio = 0
++    for mid, m in list(meetings.items()):
++        if m.status not in ("done", "error") or m.notes_status == "working":
++            continue
++        age = _age_days(m, now)
++        if s.retention_days > 0 and age > s.retention_days:
++            meetings.pop(mid, None)
++            shutil.rmtree(m.dir, ignore_errors=True)
++            gone += 1
++            continue
++        if s.audio_retention_days > 0 and age > s.audio_retention_days and (m.dir / "audio").exists():
++            shutil.rmtree(m.dir / "audio", ignore_errors=True)
++            audio += 1
++    if gone or audio:
++        log.info("срок хранения: удалено встреч %d, папок со звуком %d", gone, audio)
++    return gone, audio
++
++
++async def retention_loop(meetings: dict, every: float = 3600.0) -> None:
++    s = _s()
++    if s.retention_days <= 0 and s.audio_retention_days <= 0:
++        return
++    while True:
++        try:
++            await asyncio.to_thread(apply_retention, meetings)
++        except Exception:
++            log.exception("срок хранения: ошибка очистки")
++        await asyncio.sleep(every)
++
++
++# --- запуск и остановка ---------------------------------------------------------------------
++
++_bg: list[asyncio.Task] = []
++
++
++def on_startup(state) -> None:
++    from .security import startup_warnings
++    for w in startup_warnings():
++        log.warning(w)
++    if not _s().keep_audio:
++        log.info("VM_KEEP_AUDIO=0: звук участников на диск не пишется")
++    _bg.append(asyncio.create_task(retention_loop(state.meetings), name="retention"))
++
++
++async def shutdown_meetings(meetings: Iterable, timeout: float) -> None:
++    """SIGTERM (docker stop, systemctl stop): бот выходит из созвонов, дораспознаёт хвост
++    и пишет протокол. Дольше timeout не ждём — потом сохраняем то, что есть."""
++    ms = list(meetings)
++    live = [m for m in ms if m.status in ("live", "joining")]
++    busy = [m for m in ms if m.status == "processing" or m.notes_status == "working"]
++    if not live and not busy:
++        return
++    log.info("остановка сервера: завершаю встреч %d, жду обработки ещё %d", len(live), len(busy))
++    tasks = [asyncio.create_task(m.stop(reason="shutdown")) for m in live]
++    tasks += [t for m in busy for t in list(getattr(m, "_tasks", ())) if not t.done()]
++    if tasks:
++        done, pending = await asyncio.wait(tasks, timeout=timeout)
++        if pending:
++            log.warning("остановка сервера: %d задач не успели за %.0f с", len(pending), timeout)
++    for m in live + busy:
++        try:
++            m.save()
++        except Exception:
++            log.exception("не удалось сохранить встречу %s", m.id)
++
++
++async def on_shutdown(state) -> None:
++    for t in _bg:
++        t.cancel()
++    _bg.clear()
++    await shutdown_meetings(state.meetings.values(), _s().shutdown_timeout)
+diff --git a/meetbot/security.py b/meetbot/security.py
+new file mode 100644
+index 0000000..5fa6c87
+--- /dev/null
++++ b/meetbot/security.py
+@@ -0,0 +1,422 @@
++"""Защита веб-интерфейса: вход, заголовки, ограничения запросов, список разрешённых Jitsi.
++
++Всё собрано в одну ASGI-прослойку (install), чтобы её было видно целиком:
++
++- адрес клиента и схема (http/https) берутся из X-Forwarded-* только от доверенных прокси;
++- вход: пароль (Basic + подписанная cookie для WebSocket), либо SSO через обратный прокси
++  (заголовок VM_AUTH_HEADER), либо без входа, если не задано ни то ни другое;
++- запросы с чужих сайтов (CSRF, перехват WebSocket) отбиваются по заголовку Origin;
++- тело запроса не больше VM_MAX_BODY, создание встреч ограничено по частоте и числу;
++- заголовки безопасности и CSP для интерфейса.
++"""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import hmac
++import logging
++import re
++import time
++from collections import defaultdict, deque
++from urllib.parse import urlsplit
++
++from fastapi import HTTPException
++from starlette.datastructures import Headers
++from starlette.requests import HTTPConnection
++from starlette.responses import PlainTextResponse
++from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
++
++from . import config, ops
++
++log = logging.getLogger("meetbot.security")
++
++COOKIE = "vm_auth"
++COOKIE_DAYS = 30
++# Пути без входа: проверка живости для Docker/systemd и балансировщика.
++PUBLIC_PATHS = ("/healthz",)
++_UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
++
++
++def _s():
++    # Через модуль, а не «from .config import settings»: тесты подменяют настройки.
++    return config.settings
++
++
++# --- разрешённые Jitsi ------------------------------------------------------------
++
++def _idna(host: str) -> str:
++    host = host.strip().strip(".").lower()
++    try:
++        return host.encode("idna").decode("ascii")
++    except UnicodeError:
++        return host
++
++
++def host_allowed(host: str, port: int | None, patterns: tuple[str, ...] | list[str]) -> bool:
++    """«meet.company.ru» — ровно этот сервер (любой порт), «*.company.ru» — его поддомены,
++    «meet.company.ru:8443» — только этот порт, «*» — любой. Пустой список — любой."""
++    if not patterns:
++        return True
++    host = _idna(host)
++    for pat in patterns:
++        pat = pat.strip().lower()
++        if pat == "*":
++            return True
++        p_host, p_port = pat, None
++        if pat.count(":") == 1:                     # «хост:порт» (IPv6 в ссылках Jitsi не бывает)
++            p_host, raw_port = pat.split(":")
++            if not raw_port.isdigit():
++                continue
++            p_port = int(raw_port)
++        if p_port is not None and p_port != (port or 443):
++            continue
++        if p_host.startswith("*."):
++            suffix = "." + _idna(p_host[2:])
++            if host.endswith(suffix) and len(host) > len(suffix):
++                return True
++        elif host == _idna(p_host):
++            return True
++    return False
++
++
++def check_jitsi_url(url: str) -> None:
++    """Пускать бота только в разрешённые Jitsi (VM_ALLOWED_HOSTS): иначе сервер можно
++    заставить открыть любой адрес изнутри сети компании. Ошибка — ValueError с текстом
++    для пользователя."""
++    parts = urlsplit(url)
++    if parts.scheme not in ("https", "http") or not parts.hostname:
++        raise ValueError("Нужна ссылка на комнату, например https://meet.example.ru/planerka")
++    if parts.username or parts.password or "@" in parts.netloc:
++        raise ValueError("В ссылке на встречу не должно быть логина и пароля.")
++    try:
++        port = parts.port
++    except ValueError:
++        raise ValueError("В ссылке неверный порт.")
++    if not host_allowed(parts.hostname, port, _s().allowed_hosts):
++        raise ValueError(f"Сервер {parts.hostname} не входит в список разрешённых Jitsi. "
++                         "Администратор задаёт его в VM_ALLOWED_HOSTS.")
++
++
++# --- частота и число встреч --------------------------------------------------------
++
++class RateLimiter:
++    """Скользящее окно в памяти процесса: не больше limit событий за window секунд."""
++
++    def __init__(self, limit: int, window: float):
++        self.limit = limit
++        self.window = window
++        self._hits: dict[str, deque[float]] = defaultdict(deque)
++
++    def _trim(self, key: str, now: float) -> deque[float]:
++        q = self._hits[key]
++        while q and now - q[0] > self.window:
++            q.popleft()
++        if not q:
++            self._hits.pop(key, None)
++            q = self._hits[key]
++        return q
++
++    def blocked(self, key: str, now: float | None = None) -> bool:
++        now = time.monotonic() if now is None else now
++        return self.limit > 0 and len(self._trim(key, now)) >= self.limit
++
++    def hit(self, key: str, now: float | None = None) -> bool:
++        """Отмечает событие. False — лимит уже исчерпан (событие не засчитано)."""
++        now = time.monotonic() if now is None else now
++        if self.blocked(key, now):
++            return False
++        self._hits[key].append(now)
++        return True
++
++
++_create_limit = RateLimiter(0, 60.0)
++_auth_failures = RateLimiter(20, 600.0)     # 20 неверных паролей за 10 минут с одного адреса
++
++
++def client_ip(conn: HTTPConnection) -> str:
++    return conn.client.host if conn.client else "-"
++
++
++def check_create(conn: HTTPConnection, active: int) -> None:
++    """Вызывается при создании встречи. active — сколько встреч сейчас идёт."""
++    s = _s()
++    if s.max_meetings and active >= s.max_meetings:
++        raise HTTPException(429, f"Сервер уже ведёт {active} встреч(и) — это предел "
++                                 f"(VM_MAX_MEETINGS={s.max_meetings}). Завершите одну из них.")
++    _create_limit.limit = s.create_per_minute
++    if not _create_limit.hit(client_ip(conn)):
++        raise HTTPException(429, "Слишком много новых встреч за минуту. Подождите немного.")
++
++
++# --- вход ---------------------------------------------------------------------------
++
++def _cookie_key() -> bytes:
++    return hashlib.sha256(b"voicemind-meet-cookie|" + _s().password.encode()).digest()
++
++
++def make_cookie(now: float | None = None) -> str:
++    exp = str(int((now or time.time()) + COOKIE_DAYS * 86400))
++    sig = hmac.new(_cookie_key(), exp.encode(), "sha256").hexdigest()
++    return f"{exp}.{sig}"
++
++
++def cookie_valid(value: str | None, now: float | None = None) -> float:
++    """Сколько секунд cookie ещё действует (0 — недействительна)."""
++    if not value or "." not in value:
++        return 0.0
++    exp, _, sig = value.partition(".")
++    good = hmac.new(_cookie_key(), exp.encode(), "sha256").hexdigest()
++    if not exp.isdigit() or not hmac.compare_digest(sig.encode(), good.encode()):
++        return 0.0
++    return max(0.0, int(exp) - (now or time.time()))
++
++
++def _basic_password(header: str | None) -> str | None:
++    if not header or not header[:6].lower() == "basic ":
++        return None
++    try:
++        _user, _, pwd = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8").partition(":")
++    except Exception:
++        return ""
++    return pwd
++
++
++def _trusted(conn: HTTPConnection) -> bool:
++    return bool(conn.scope.get("vm_proxy_trusted"))
++
++
++def auth_user(conn: HTTPConnection) -> str | None:
++    """Кто вошёл: имя пользователя SSO, «password», «anonymous» или None (не вошёл)."""
++    s = _s()
++    if s.auth_header and _trusted(conn):
++        user = conn.headers.get(s.auth_header, "").strip()
++        if user:
++            return user[:200]
++    if s.password:
++        if cookie_valid(conn.cookies.get(COOKIE)):
++            return "password"
++        pwd = _basic_password(conn.headers.get("authorization"))
++        if pwd is not None and hmac.compare_digest(pwd.encode(), s.password.encode()):
++            return "password"
++        return None
++    if s.auth_header:
++        return None
++    return "anonymous"
++
++
++def is_authorized(conn: HTTPConnection) -> bool:
++    return auth_user(conn) is not None
++
++
++def _metrics_token_ok(conn: HTTPConnection) -> bool:
++    tok = _s().metrics_token
++    got = conn.headers.get("authorization", "")
++    return bool(tok) and got[:7].lower() == "bearer " and hmac.compare_digest(got[7:].strip().encode(),
++                                                                             tok.encode())
++
++
++def _same_origin(conn: HTTPConnection) -> bool:
++    """Запрос пришёл со страницы этого же сервера (или не из браузера вовсе)."""
++    origin = conn.headers.get("origin")
++    if origin is None:
++        # Старые браузеры не шлют Origin на POST с того же сайта — тогда смотрим Sec-Fetch-Site.
++        return conn.headers.get("sec-fetch-site", "same-origin") in ("same-origin", "none")
++    if origin == "null":
++        return False
++    netloc = urlsplit(origin).netloc.lower()
++    hosts = {conn.headers.get("host", "").lower()}
++    if _trusted(conn) and conn.headers.get("x-forwarded-host"):
++        # Прокси, который меняет Host (некоторые Ingress), передаёт исходный в X-Forwarded-Host.
++        hosts.add(conn.headers["x-forwarded-host"].split(",")[0].strip().lower())
++    return netloc in hosts
++
++
++# --- заголовки -----------------------------------------------------------------------
++
++def security_headers(conn: HTTPConnection) -> list[tuple[bytes, bytes]]:
++    host = re.sub(r"[^A-Za-z0-9.:\[\]-]", "", conn.headers.get("host", ""))
++    # Интерфейс — только свои файлы (/static/app.js), без встроенных скриптов.
++    # style 'unsafe-inline' нужен для атрибутов style="--c:…" в разметке, которую строит app.js.
++    csp = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
++           "img-src 'self' data: blob:; font-src 'self' data:; "
++           f"connect-src 'self' ws://{host} wss://{host}; media-src 'self' blob:; "
++           "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
++    h = [
++        (b"content-security-policy", csp.encode("latin-1", "replace")),
++        (b"x-content-type-options", b"nosniff"),
++        (b"x-frame-options", b"DENY"),
++        # Ссылки на встречи в интерфейсе не должны утекать через Referer.
++        (b"referrer-policy", b"no-referrer"),
++        (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=()"),
++        (b"cross-origin-opener-policy", b"same-origin"),
++        (b"cross-origin-resource-policy", b"same-origin"),
++    ]
++    if conn.url.path.startswith("/api/") or conn.url.path == "/metrics":
++        h.append((b"cache-control", b"no-store"))
++    return h
++
++
++def _cookie_header(conn: HTTPConnection, value: str, max_age: int) -> tuple[bytes, bytes]:
++    mode = _s().cookie_secure
++    secure = mode in ("1", "true", "yes") or (mode == "auto" and conn.url.scheme in ("https", "wss"))
++    parts = [f"{COOKIE}={value}", "Path=/", f"Max-Age={max_age}", "HttpOnly", "SameSite=Strict"]
++    if secure:
++        parts.append("Secure")
++    return b"set-cookie", "; ".join(parts).encode("latin-1")
++
++
++# --- ASGI-прослойка --------------------------------------------------------------------
++
++class _Peer:
++    """Самая внешняя: запоминает, пришёл ли запрос напрямую от доверенного прокси,
++    до того как ProxyHeadersMiddleware подменит адрес клиента."""
++
++    def __init__(self, app, trusted: tuple[str, ...]):
++        self.app = ProxyHeadersMiddleware(app, trusted_hosts=list(trusted) or [])
++        self.trusted = self.app.trusted_hosts
++
++    async def __call__(self, scope, receive, send):
++        if scope["type"] in ("http", "websocket"):
++            peer = scope.get("client")
++            scope["vm_proxy_trusted"] = bool(peer) and peer[0] in self.trusted
++        await self.app(scope, receive, send)
++
++
++class _BodyTooLarge(Exception):
++    pass
++
++
++class _Guard:
++    def __init__(self, app):
++        self.app = app
++
++    async def __call__(self, scope, receive, send):
++        if scope["type"] not in ("http", "websocket"):
++            return await self.app(scope, receive, send)
++        conn = HTTPConnection(scope)
++        path = scope.get("path", "")
++        s = _s()
++        ops.bind_meeting_from_path(path)
++
++        if scope["type"] == "websocket":
++            if not _same_origin(conn) or not is_authorized(conn):
++                log.warning("WebSocket отклонён: %s %s", client_ip(conn), path)
++                await send({"type": "websocket.close", "code": 4401})
++                return
++            return await self.app(scope, receive, send)
++
++        method = scope.get("method", "GET")
++        if path in PUBLIC_PATHS or (path == "/metrics" and _metrics_token_ok(conn)):
++            return await self._serve(conn, scope, receive, send, cookie=False)
++
++        ip = client_ip(conn)
++        user = auth_user(conn)
++        if user is None:
++            if _basic_password(conn.headers.get("authorization")) is not None:
++                if not _auth_failures.hit(ip):
++                    log.warning("слишком много неверных паролей с %s", ip)
++                    return await self._reply(conn, scope, receive, send, 429,
++                                             "Слишком много попыток входа. Подождите 10 минут.")
++                log.warning("неверный пароль с %s", ip)
++            if s.password:
++                return await self._reply(conn, scope, receive, send, 401, "Нужен пароль", {
++                    "www-authenticate": 'Basic realm="VoiceMind Meet", charset="UTF-8"'})
++            return await self._reply(conn, scope, receive, send, 401,
++                                     "Нужен вход через единый вход компании (SSO).")
++        if _auth_failures.blocked(ip) and user == "password" and not conn.cookies.get(COOKIE):
++            return await self._reply(conn, scope, receive, send, 429,
++                                     "Слишком много попыток входа. Подождите 10 минут.")
++
++        if method in _UNSAFE and not _same_origin(conn):
++            log.warning("запрос с чужого сайта отклонён: %s %s Origin=%s", method, path,
++                        conn.headers.get("origin"))
++            return await self._reply(conn, scope, receive, send, 403, "Запрос с чужого сайта отклонён.")
++
++        if path == "/logout":
++            # 401 заставляет браузер забыть введённый пароль, а cookie стираем.
++            return await self._reply(conn, scope, receive, send, 401,
++                                     "Вы вышли. Обновите страницу, чтобы войти снова.", {
++                                         "www-authenticate": 'Basic realm="VoiceMind Meet", charset="UTF-8"'
++                                     } if s.password else {}, clear_cookie=True)
++
++        refresh = bool(s.password) and user == "password" and \
++            cookie_valid(conn.cookies.get(COOKIE)) < 7 * 86400
++        return await self._serve(conn, scope, receive, send, cookie=refresh)
++
++    async def _serve(self, conn, scope, receive, send, *, cookie: bool):
++        s = _s()
++        length = Headers(scope=scope).get("content-length")
++        if length is not None and (not length.isdigit() or int(length) > s.max_body):
++            return await self._reply(conn, scope, receive, send, 413, "Слишком большой запрос.")
++
++        received = 0
++        started = False
++
++        async def limited_receive():
++            nonlocal received
++            msg = await receive()
++            if msg["type"] == "http.request":
++                received += len(msg.get("body", b""))
++                if received > s.max_body:
++                    raise _BodyTooLarge
++            return msg
++
++        extra = security_headers(conn)
++        if cookie:
++            # Браузеры не всегда отправляют пароль при открытии WebSocket, а cookie — всегда.
++            extra.append(_cookie_header(conn, make_cookie(), COOKIE_DAYS * 86400))
++
++        async def send_with_headers(msg):
++            nonlocal started
++            if msg["type"] == "http.response.start":
++                started = True
++                have = {k.lower() for k, _ in msg.get("headers", [])}
++                msg = dict(msg)
++                msg["headers"] = list(msg.get("headers", [])) + [(k, v) for k, v in extra
++                                                                 if k not in have or k == b"set-cookie"]
++            await send(msg)
++
++        try:
++            await self.app(scope, limited_receive, send_with_headers)
++        except _BodyTooLarge:
++            if not started:
++                await self._reply(conn, scope, receive, send, 413, "Слишком большой запрос.")
++
++    async def _reply(self, conn, scope, receive, send, status: int, text: str,
++                     headers: dict | None = None, clear_cookie: bool = False):
++        resp = PlainTextResponse(text, status_code=status, headers=headers or {})
++        for k, v in security_headers(conn):
++            if k.decode() not in resp.headers:
++                resp.raw_headers.append((k, v))
++        if clear_cookie:
++            resp.raw_headers.append(_cookie_header(conn, "", 0))
++        await resp(scope, receive, send)
++
++
++def install(app) -> None:
++    """Подключить защиту к приложению FastAPI. Вызывать после всех @app.middleware."""
++    s = _s()
++    app.add_middleware(_Guard)
++    app.add_middleware(_Peer, trusted=s.trusted_proxies)
++
++    @app.get("/logout", include_in_schema=False)
++    async def _logout():  # отвечает _Guard; маршрут нужен, чтобы путь существовал
++        return PlainTextResponse("", status_code=401)
++
++
++def startup_warnings() -> list[str]:
++    s = _s()
++    out = []
++    exposed = s.host not in ("127.0.0.1", "::1", "localhost")
++    if exposed and not s.password and not s.auth_header:
++        out.append("интерфейс открыт без пароля на %s — задайте VM_PASSWORD или VM_AUTH_HEADER" % s.host)
++    if exposed and not s.allowed_hosts:
++        out.append("VM_ALLOWED_HOSTS не задан — бота можно отправить по любому адресу; "
++                   "укажите свой Jitsi, например VM_ALLOWED_HOSTS=meet.company.ru")
++    if s.auth_header and "*" in s.trusted_proxies:
++        out.append("VM_TRUSTED_PROXIES=* вместе с VM_AUTH_HEADER: заголовок входа можно подделать, "
++                   "если приложение доступно в обход прокси")
++    if s.cookie_secure not in ("auto", "1", "0", "true", "false", "yes", "no"):
++        out.append("VM_COOKIE_SECURE должен быть auto, 1 или 0")
++    return out
+diff --git a/meetbot/server.py b/meetbot/server.py
+index c370c75..2ebbb04 100644
+--- a/meetbot/server.py
++++ b/meetbot/server.py
+@@ -3,23 +3,22 @@
+ from __future__ import annotations
+ 
+ import asyncio
+-import base64
+-import hmac
+ import json
+ import logging
+ import re
+ import shutil
+ from contextlib import asynccontextmanager
+ from pathlib import Path
+-from urllib.parse import quote
++from urllib.parse import quote, urlsplit
+ 
+-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
++from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+ from fastapi.responses import FileResponse, PlainTextResponse, Response
+ from fastapi.staticfiles import StaticFiles
+ from pydantic import BaseModel, Field
+ 
+ from .asr import Transcriber
+ from .bot import Browsers, normalize_url
++from . import ops, security
+ from .config import settings
+ from .export import to_docx, to_markdown
+ from .meeting import Meeting, new_id
+@@ -53,17 +52,16 @@ def _load_meetings() -> None:
+ 
+ @asynccontextmanager
+ async def lifespan(_app: FastAPI):
+-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+-    logging.getLogger("httpx").setLevel(logging.WARNING)
++    ops.setup_logging()
++    ops.secure_data_dir()
+     S.asr = Transcriber(settings.whisper_url, settings.language, settings.beam_size)
+     S.asr.start()
+     S.notes = NotesWriter(settings.llm_url, settings.llm_ctx_tokens)
+     S.browsers = Browsers(headless=settings.headless)
+     _load_meetings()
++    ops.on_startup(S)
+     yield
+-    for m in S.meetings.values():
+-        if m.status in ("live", "joining"):
+-            await m.stop(reason="shutdown")
++    await ops.on_shutdown(S)     # SIGTERM: бот выходит из созвонов и дописывает протоколы
+     await S.browsers.close()
+     await S.asr.close()
+     await S.notes.close()
+@@ -72,36 +70,6 @@ async def lifespan(_app: FastAPI):
+ app = FastAPI(title="VoiceMind Meet", lifespan=lifespan)
+ 
+ 
+-def _token() -> str:
+-    return hmac.new(settings.password.encode(), b"voicemind-meet", "sha256").hexdigest()
+-
+-
+-def _authorized(header: str | None, cookie: str | None = None) -> bool:
+-    if not settings.password:
+-        return True
+-    if cookie and hmac.compare_digest(cookie, _token()):
+-        return True
+-    if not header or not header.lower().startswith("basic "):
+-        return False
+-    try:
+-        _user, _, pwd = base64.b64decode(header[6:]).decode("utf-8").partition(":")
+-    except Exception:
+-        return False
+-    return hmac.compare_digest(pwd.encode(), settings.password.encode())
+-
+-
+-@app.middleware("http")
+-async def basic_auth(request, call_next):
+-    if not _authorized(request.headers.get("authorization"), request.cookies.get("vm_auth")):
+-        return Response("Нужен пароль", status_code=401,
+-                        headers={"WWW-Authenticate": 'Basic realm="VoiceMind Meet", charset="UTF-8"'})
+-    resp = await call_next(request)
+-    if settings.password and request.cookies.get("vm_auth") != _token():
+-        # Браузеры не всегда отправляют пароль при открытии WebSocket, а cookie — всегда.
+-        resp.set_cookie("vm_auth", _token(), httponly=True, samesite="strict", max_age=30 * 86400)
+-    return resp
+-
+-
+ @app.middleware("http")
+ async def revalidate_static(request, call_next):
+     # Браузер переспрашивает файлы интерфейса (ETag), поэтому после обновления
+@@ -112,6 +80,9 @@ async def revalidate_static(request, call_next):
+     return resp
+ 
+ 
++security.install(app)   # вход, заголовки безопасности, лимиты — см. meetbot/security.py
++
++
+ def _get(mid: str) -> Meeting:
+     m = S.meetings.get(mid)
+     if not m:
+@@ -131,9 +102,18 @@ class Rename(BaseModel):
+ 
+ @app.get("/api/health")
+ async def health():
+-    w, l = await asyncio.gather(S.asr.health(), S.notes.health())
+-    return {"whisper": w, "llm": l, "queue": S.asr.pending(),
+-            "live": sum(1 for m in S.meetings.values() if m.status == "live")}
++    return await ops.health(S)
++
++
++@app.get("/healthz", include_in_schema=False)
++async def healthz():
++    """Жив ли процесс — для Docker и systemd. Без входа и без обращения к моделям."""
++    return {"ok": True}
++
++
++@app.get("/metrics", include_in_schema=False)
++async def metrics():
++    return PlainTextResponse(await ops.metrics(S), media_type="text/plain; version=0.0.4; charset=utf-8")
+ 
+ 
+ @app.get("/api/meetings")
+@@ -143,17 +123,21 @@ async def list_meetings():
+ 
+ 
+ @app.post("/api/meetings")
+-async def create_meeting(body: NewMeeting):
++async def create_meeting(body: NewMeeting, request: Request):
+     try:
+         url = normalize_url(body.url)
++        security.check_jitsi_url(url)
+     except ValueError as e:
+         raise HTTPException(400, str(e))
+     for m in S.meetings.values():
+         if m.url == url and m.status in ("joining", "live"):
+             return m.summary()          # бот уже в этой комнате
++    security.check_create(request, sum(1 for m in S.meetings.values() if m.status in ("joining", "live")))
+     m = Meeting(new_id(), url, body.title.strip(), body.glossary.strip(),
+                 asr=S.asr, notes=S.notes, browsers=S.browsers)
+     S.meetings[m.id] = m
++    ops.meeting_id.set(m.id)            # id встречи во всех записях журнала её задач
++    log.info("новая встреча %s на %s (%s)", m.id, urlsplit(url).hostname, security.auth_user(request))
+     m._spawn(m.start())
+     return m.summary()
+ 
+@@ -226,7 +210,7 @@ async def export_docx(mid: str):
+ 
+ @app.websocket("/api/meetings/{mid}/ws")
+ async def meeting_ws(ws: WebSocket, mid: str):
+-    if not _authorized(ws.headers.get("authorization"), ws.cookies.get("vm_auth")):
++    if not security.is_authorized(ws):
+         await ws.close(code=4401)
+         return
+     m = S.meetings.get(mid)
+@@ -261,7 +245,13 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
+ 
+ def main() -> None:
+     import uvicorn
+-    uvicorn.run("meetbot.server:app", host=settings.host, port=settings.port, log_level="info")
++    ops.setup_logging()
++    # Адрес клиента и https из X-Forwarded-* разбирает security (только от VM_TRUSTED_PROXIES).
++    # timeout_graceful_shutdown — сколько ждать открытые соединения; встречи дописываются
++    # после этого, в lifespan (VM_SHUTDOWN_TIMEOUT).
++    uvicorn.run("meetbot.server:app", host=settings.host, port=settings.port, log_config=None,
++                proxy_headers=False, server_header=False, timeout_graceful_shutdown=10,
++                ws_max_size=1 << 20)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_ops.py b/tests/test_ops.py
+new file mode 100644
+index 0000000..44cd601
+--- /dev/null
++++ b/tests/test_ops.py
+@@ -0,0 +1,380 @@
++"""Эксплуатация и защита: вход, заголовки, список Jitsi, лимиты, журнал, метрики, срок хранения."""
++
++import asyncio
++import base64
++import dataclasses
++import json
++import logging
++import time
++from pathlib import Path
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++from fastapi import FastAPI, Request, WebSocket
++from fastapi.testclient import TestClient
++
++from meetbot import config, ops, security
++
++
++@pytest.fixture
++def cfg(monkeypatch, tmp_path):
++    """Подменить настройки: cfg(password="x", ...)."""
++    def apply(**kw):
++        kw.setdefault("data_dir", tmp_path)
++        s = dataclasses.replace(config.settings, **kw)
++        monkeypatch.setattr(config, "settings", s)
++        return s
++    security._auth_failures._hits.clear()
++    security._create_limit._hits.clear()
++    return apply
++
++
++def make_app() -> FastAPI:
++    app = FastAPI()
++
++    @app.get("/")
++    async def index():
++        return {"ok": True}
++
++    @app.post("/api/echo")
++    async def echo(request: Request):
++        return {"n": len(await request.body()), "scheme": request.url.scheme,
++                "ip": request.client.host, "user": security.auth_user(request)}
++
++    @app.get("/healthz")
++    async def healthz():
++        return {"ok": True}
++
++    @app.get("/metrics")
++    async def metrics():
++        return {"m": 1}
++
++    @app.websocket("/ws")
++    async def ws(sock: WebSocket):
++        await sock.accept()
++        await sock.send_text("hi")
++        await sock.close()
++
++    security.install(app)
++    return app
++
++
++def basic(pwd: str, user: str = "x") -> dict:
++    return {"Authorization": "Basic " + base64.b64encode(f"{user}:{pwd}".encode()).decode()}
++
++
++# --- список разрешённых Jitsi --------------------------------------------------------------
++
++@pytest.mark.parametrize("host, port, patterns, ok", [
++    ("meet.company.ru", None, (), True),                       # список пуст — любой
++    ("meet.company.ru", None, ("meet.company.ru",), True),
++    ("MEET.company.ru", 8443, ("meet.company.ru",), True),      # порт не указан в шаблоне — любой
++    ("evil.ru", None, ("meet.company.ru",), False),
++    ("a.company.ru", None, ("*.company.ru",), True),
++    ("company.ru", None, ("*.company.ru",), False),
++    ("evilcompany.ru", None, ("*.company.ru",), False),
++    ("meet.company.ru", 8443, ("meet.company.ru:8443",), True),
++    ("meet.company.ru", None, ("meet.company.ru:8443",), False),
++    ("meet.company.ru", 443, ("meet.company.ru:443",), True),
++    ("встреча.рф", None, ("встреча.рф",), True),
++    ("xn--80adj7beg1b.xn--p1ai", None, ("встреча.рф",), True),
++    ("anything.org", None, ("*",), True),
++])
++def test_host_allowed(host, port, patterns, ok):
++    assert security.host_allowed(host, port, patterns) is ok
++
++
++def test_check_jitsi_url(cfg):
++    cfg(allowed_hosts=("meet.company.ru",))
++    security.check_jitsi_url("https://meet.company.ru/planerka")
++    for bad in ("https://evil.ru/room", "https://meet.company.ru@evil.ru/room",
++                "https://user:pw@meet.company.ru/room", "https://meet.company.ru:99999/r", "ftp://meet.company.ru/r"):
++        with pytest.raises(ValueError):
++            security.check_jitsi_url(bad)
++
++
++# --- вход ---------------------------------------------------------------------------------
++
++def test_no_auth_by_default(cfg):
++    cfg(password="", auth_header="")
++    c = TestClient(make_app())
++    assert c.get("/").status_code == 200
++
++
++def test_password_and_cookie(cfg):
++    cfg(password="секрет", cookie_secure="auto")
++    c = TestClient(make_app())
++    r = c.get("/")
++    assert r.status_code == 401 and "Basic" in r.headers["www-authenticate"]
++    assert c.get("/", headers=basic("wrong")).status_code == 401
++    r = c.get("/", headers=basic("секрет"))
++    assert r.status_code == 200
++    sc = r.headers["set-cookie"]
++    assert "HttpOnly" in sc and "SameSite=Strict" in sc and "Secure" not in sc   # http — без Secure
++    assert c.get("/").status_code == 200                                          # дальше по cookie
++    c.cookies.set(security.COOKIE, "123.abc")
++    assert c.get("/").status_code == 401                                          # поддельная cookie
++
++
++def test_cookie_secure_behind_https_proxy(cfg):
++    cfg(password="p", trusted_proxies=("testclient",))
++    c = TestClient(make_app())
++    r = c.get("/", headers={**basic("p"), "X-Forwarded-Proto": "https"})
++    assert "Secure" in r.headers["set-cookie"]
++    cfg(password="p", trusted_proxies=())                   # прокси не доверенный — заголовку не верим
++    c = TestClient(make_app())
++    r = c.get("/", headers={**basic("p"), "X-Forwarded-Proto": "https"})
++    assert "Secure" not in r.headers["set-cookie"]
++    cfg(password="p", trusted_proxies=(), cookie_secure="1")
++    r = TestClient(make_app()).get("/", headers=basic("p"))
++    assert "Secure" in r.headers["set-cookie"]
++
++
++def test_cookie_expiry():
++    now = time.time()
++    v = security.make_cookie(now - 31 * 86400)
++    assert security.cookie_valid(v, now) == 0
++    assert security.cookie_valid(security.make_cookie(now), now) > 29 * 86400
++    exp, _, sig = security.make_cookie(now).partition(".")
++    assert security.cookie_valid(f"{int(exp) + 10**6}.{sig}", now) == 0         # срок не подделать
++
++
++def test_bruteforce_lockout(cfg):
++    cfg(password="p")
++    c = TestClient(make_app())
++    codes = [c.get("/", headers=basic(f"w{i}")).status_code for i in range(22)]
++    assert codes[:20] == [401] * 20 and codes[-1] == 429
++    assert c.get("/", headers=basic("p")).status_code == 429       # и верный пароль, пока не остынет
++
++
++def test_logout(cfg):
++    cfg(password="p")
++    c = TestClient(make_app())
++    r = c.get("/logout", headers=basic("p"))
++    assert r.status_code == 401 and "Max-Age=0" in r.headers["set-cookie"]
++
++
++def test_sso_header_only_from_trusted_proxy(cfg):
++    cfg(password="", auth_header="X-Forwarded-User", trusted_proxies=("testclient",))
++    c = TestClient(make_app())
++    assert c.get("/").status_code == 401
++    r = c.post("/api/echo", headers={"X-Forwarded-User": "ivanov", "Origin": "http://testserver"})
++    assert r.status_code == 200 and r.json()["user"] == "ivanov"
++    cfg(password="", auth_header="X-Forwarded-User", trusted_proxies=("10.0.0.1",))
++    c = TestClient(make_app())
++    assert c.get("/", headers={"X-Forwarded-User": "ivanov"}).status_code == 401
++
++
++def test_forwarded_for_only_from_trusted(cfg):
++    cfg(password="", trusted_proxies=())
++    r = TestClient(make_app()).post("/api/echo", headers={"X-Forwarded-For": "1.2.3.4"})
++    assert r.json()["ip"] == "testclient"
++
++
++def test_metrics_token(cfg):
++    cfg(password="p", metrics_token="tok")
++    c = TestClient(make_app())
++    assert c.get("/metrics").status_code == 401
++    assert c.get("/metrics", headers={"Authorization": "Bearer tok"}).status_code == 200
++    assert c.get("/", headers={"Authorization": "Bearer tok"}).status_code == 401  # только /metrics
++    assert c.get("/healthz").status_code == 200                                    # без входа
++
++
++# --- CSRF, тело запроса, заголовки ------------------------------------------------------------
++
++def test_cross_origin_post_rejected(cfg):
++    cfg(password="")
++    c = TestClient(make_app())
++    assert c.post("/api/echo", headers={"Origin": "https://evil.example"}).status_code == 403
++    assert c.post("/api/echo", headers={"Origin": "http://testserver"}).status_code == 200
++    assert c.post("/api/echo", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
++    assert c.post("/api/echo").status_code == 200              # не браузер (curl) — без Origin
++
++
++def test_websocket_origin_and_auth(cfg):
++    cfg(password="p")
++    c = TestClient(make_app())
++    with pytest.raises(Exception):
++        with c.websocket_connect("/ws", headers={"Origin": "http://testserver"}):
++            pass
++    with c.websocket_connect("/ws", headers={**basic("p"), "Origin": "http://testserver"}) as ws:
++        assert ws.receive_text() == "hi"
++    with pytest.raises(Exception):
++        with c.websocket_connect("/ws", headers={**basic("p"), "Origin": "https://evil.example"}):
++            pass
++
++
++def test_body_limit(cfg):
++    cfg(password="", max_body=100)
++    c = TestClient(make_app())
++    assert c.post("/api/echo", content=b"x" * 50).status_code == 200
++    assert c.post("/api/echo", content=b"x" * 500).status_code == 413
++
++    def chunks():
++        for _ in range(10):
++            yield b"x" * 50
++    assert c.post("/api/echo", content=chunks()).status_code == 413     # без Content-Length
++
++
++def test_security_headers(cfg):
++    cfg(password="")
++    r = TestClient(make_app()).get("/")
++    csp = r.headers["content-security-policy"]
++    assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp and "unsafe-eval" not in csp
++    assert r.headers["x-frame-options"] == "DENY"
++    assert r.headers["referrer-policy"] == "no-referrer"
++    assert "access-control-allow-origin" not in r.headers                # CORS закрыт
++
++
++def test_ui_has_no_inline_scripts():
++    """CSP запрещает встроенные скрипты: интерфейс должен грузить только /static/*.js."""
++    import re
++    html = (Path(__file__).parent.parent / "meetbot" / "static" / "index.html").read_text(encoding="utf-8")
++    for attrs, body in re.findall(r"<script([^>]*)>(.*?)</script>", html, re.S):
++        assert "src=" in attrs and not body.strip()
++    assert not re.search(r"\son[a-z]+=", html)
++
++
++# --- создание встречи: список Jitsi и лимиты ------------------------------------------------
++
++def test_create_meeting_checks(cfg, monkeypatch):
++    from meetbot import server
++    cfg(password="", allowed_hosts=("meet.company.ru",), max_meetings=1)
++    monkeypatch.setattr(server.S, "meetings", {})
++    c = TestClient(server.app)
++    r = c.post("/api/meetings", json={"url": "https://evil.ru/room"})
++    assert r.status_code == 400 and "VM_ALLOWED_HOSTS" in r.json()["detail"]
++    server.S.meetings["x"] = SimpleNamespace(url="https://meet.company.ru/other", status="live")
++    r = c.post("/api/meetings", json={"url": "meet.company.ru/planerka"})
++    assert r.status_code == 429
++
++
++def test_rate_limiter():
++    rl = security.RateLimiter(2, 60)
++    assert rl.hit("a", 0) and rl.hit("a", 1) and not rl.hit("a", 2)
++    assert rl.hit("b", 2)
++    assert rl.hit("a", 61.5)
++
++
++# --- журнал -----------------------------------------------------------------------------------
++
++def test_redact():
++    s = ops.redact("join https://meet.ru/room?jwt=eyJhbGciOi.abc&x=1 password=hunter2 Authorization: Basic dXNlcjpw")
++    assert "eyJ" not in s and "hunter2" not in s and "dXNlcjpw" not in s
++    assert "x=1" in s
++
++
++def test_json_log_with_meeting_id():
++    rec = logging.LogRecord("meetbot.meeting", logging.INFO, __file__, 1, "реплика %s token=%s", ("Фёдор", "abc"), None)
++    ops.meeting_id.set("20261020-120000-abcd")
++    ops._Context().filter(rec)
++    d = json.loads(ops.JsonFormatter().format(rec))
++    assert d["meeting"] == "20261020-120000-abcd" and d["msg"] == "реплика Фёдор token=***"
++    ops.meeting_id.set("")
++
++
++def test_meeting_id_from_path():
++    ops.meeting_id.set("")
++    ops.bind_meeting_from_path("/api/meetings/20261020-120000-abcd/ws")
++    assert ops.meeting_id.get() == "20261020-120000-abcd"
++    ops.meeting_id.set("")
++
++
++# --- данные: права, срок хранения, звук ----------------------------------------------------------
++
++def _fake_meeting(tmp_path: Path, mid: str, age_days: float, status="done"):
++    d = tmp_path / "meetings" / mid
++    (d / "audio").mkdir(parents=True)
++    (d / "meeting.json").write_text("{}")
++    (d / "audio" / "p1.wav").write_bytes(b"RIFF")
++    now = time.time()
++    return SimpleNamespace(id=mid, dir=d, status=status, notes_status="ready",
++                           created_at=now - age_days * 86400 - 3600, ended_at=now - age_days * 86400)
++
++
++def test_retention(cfg, tmp_path):
++    cfg(retention_days=30, audio_retention_days=7)
++    ms = {m.id: m for m in [_fake_meeting(tmp_path, "old", 40), _fake_meeting(tmp_path, "mid", 10),
++                            _fake_meeting(tmp_path, "new", 1), _fake_meeting(tmp_path, "live", 40, "live")]}
++    assert ops.apply_retention(ms) == (1, 1)
++    assert set(ms) == {"mid", "new", "live"}
++    assert not (tmp_path / "meetings" / "old").exists()
++    assert not (tmp_path / "meetings" / "mid" / "audio").exists()
++    assert (tmp_path / "meetings" / "mid" / "meeting.json").exists()
++    assert (tmp_path / "meetings" / "new" / "audio").exists()
++    assert (tmp_path / "meetings" / "live" / "audio").exists()
++
++
++def test_retention_off(cfg, tmp_path):
++    cfg(retention_days=0, audio_retention_days=0)
++    ms = {"old": _fake_meeting(tmp_path, "old", 4000)}
++    assert ops.apply_retention(ms) == (0, 0) and "old" in ms
++
++
++def test_data_dir_private(cfg, tmp_path):
++    import os
++    import stat
++    old = os.umask(0o022)
++    try:
++        cfg(data_dir=tmp_path / "d")
++        ops.secure_data_dir()
++        assert stat.S_IMODE((tmp_path / "d").stat().st_mode) == 0o700
++        f = tmp_path / "d" / "meetings" / "x.json"
++        f.write_text("{}")
++        assert stat.S_IMODE(f.stat().st_mode) & 0o077 == 0
++    finally:
++        os.umask(old)
++
++
++def test_keep_audio_off(monkeypatch, tmp_path):
++    from meetbot import meeting
++    monkeypatch.setattr(meeting, "settings", dataclasses.replace(meeting.settings, keep_audio=False))
++    tr = meeting._Track.__new__(meeting._Track)
++    tr.m = SimpleNamespace(dir=tmp_path)
++    tr.pid = "p1"
++    tr._wav = None
++    tr._written = 0.0
++    tr._record(0.0, np.zeros(1600, dtype=np.float32))
++    assert not (tmp_path / "audio").exists()
++
++
++# --- здоровье и метрики --------------------------------------------------------------------------
++
++class _FakeASR:
++    busy_seconds = 12.5
++    audio_seconds = 100.0
++
++    async def health(self):
++        return True
++
++    def pending(self):
++        return 2
++
++
++class _FakeNotes:
++    async def health(self):
++        return False
++
++
++def test_health_and_metrics(cfg, tmp_path):
++    cfg(models_dir=tmp_path)
++    now = time.time()
++    live = SimpleNamespace(id="a", status="live", segments=[{}] * 3, created_at=now, notes=None, notes_at=None,
++                           latencies=[1.0, 2.0, 3.0],
++                           participants={"p": SimpleNamespace(left_at=None)})
++    done = SimpleNamespace(id="b", status="done", segments=[{}] * 5, created_at=now - 10 ** 6,
++                           notes={"generated_in": 14.2}, notes_at=now + 1, latencies=[], participants={})
++    state = SimpleNamespace(asr=_FakeASR(), notes=_FakeNotes(), meetings={"a": live, "b": done})
++    h = asyncio.run(ops.health(state))
++    assert h["whisper"] is True and h["llm"] is False and h["status"] == "degraded"
++    assert h["queue"] == 2 and h["live"] == 1 and h["disk_free_gb"] is not None
++    text = asyncio.run(ops.metrics(state))
++    assert 'vm_up{model="llm"} 0' in text
++    assert "vm_meetings_live 1" in text
++    assert "vm_utterances_total 3" in text           # реплики встречи с диска не считаются новыми
++    assert "vm_whisper_busy_seconds_total 12.5" in text
++    assert "vm_notes_last_seconds 14.2" in text
++    assert 'vm_asr_lag_seconds{quantile="0.9"} 3' in text
++    live.segments.append({})
++    assert "vm_utterances_total 4" in asyncio.run(ops.metrics(state))
+-- 
+2.50.1 (Apple Git-155)
+

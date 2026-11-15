@@ -1,0 +1,934 @@
+From ee7496994d1631065b1ca0078b19d2837c76a938 Mon Sep 17 00:00:00 2001
+From: Stepan <nskyu2019@gmail.com>
+Date: Tue, 20 Oct 2026 20:33:19 +0700
+Subject: [PATCH] =?UTF-8?q?WIP=20=D1=80=D0=B0=D1=81=D0=BF=D0=BE=D0=B7?=
+ =?UTF-8?q?=D0=BD=D0=B0=D0=B2=D0=B0=D0=BD=D0=B8=D0=B5:=20=D1=81=D1=82?=
+ =?UTF-8?q?=D0=B5=D0=BD=D0=B4=20bench=5Fasr,=20=D0=B3=D0=B5=D0=BD=D0=B5?=
+ =?UTF-8?q?=D1=80=D0=B0=D1=82=D0=BE=D1=80=20=D1=82=D0=B5=D1=81=D1=82=D0=BE?=
+ =?UTF-8?q?=D0=B2=D0=BE=D0=B3=D0=BE=20=D0=BD=D0=B0=D0=B1=D0=BE=D1=80=D0=B0?=
+ =?UTF-8?q?,=20=D0=B4=D0=BE=D1=80=D0=B0=D0=B1=D0=BE=D1=82=D0=BA=D0=B0=20sc?=
+ =?UTF-8?q?ore.py=20(=D0=B7=D0=B0=D0=BC=D0=B5=D1=80=D0=BE=D0=B2=20=D0=B5?=
+ =?UTF-8?q?=D1=89=D1=91=20=D0=BD=D0=B5=D1=82)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Работа агента остановлена на середине; тесты проходят.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/bench_asr.py    | 382 ++++++++++++++++++++++++++++++++++++++++++
+ tools/make_testset.py | 368 ++++++++++++++++++++++++++++++++++++++++
+ tools/score.py        | 122 +++++++++++++-
+ 3 files changed, 870 insertions(+), 2 deletions(-)
+ create mode 100644 tools/bench_asr.py
+ create mode 100644 tools/make_testset.py
+
+diff --git a/tools/bench_asr.py b/tools/bench_asr.py
+new file mode 100644
+index 0000000..c7f7e3a
+--- /dev/null
++++ b/tools/bench_asr.py
+@@ -0,0 +1,382 @@
++"""Замер распознавания без браузера: тот же конвейер, что во встрече (Meeting → _Track →
++Segmenter → Transcriber → whisper-server), но звук берётся из wav-файлов.
++
++    python tools/make_testset.py                       # один раз: data/bench/*.wav + *.json
++    python tools/bench_asr.py --url http://127.0.0.1:8188 --label base
++    python tools/bench_asr.py --live --cond clean,fan10,keys,babble --label load4
++    python tools/bench_asr.py --compare data/bench/results/base.json data/bench/results/new.json
++
++Режимы:
++  по умолчанию — «быстро»: потоки идут по очереди и подаются в конвейер без пауз.
++      Задержка оценивается как «когда VAD закрыл реплику − когда она кончилась» плюс
++      время распознавания этой реплики. Так удобно перебирать параметры.
++  --live — в реальном времени, все выбранные потоки одновременно (как участники одной
++      или нескольких встреч, --meetings). Задержка — настоящая, по часам, плюс видно
++      очередь, промежуточный текст и отставание.
++
++Условия группируются по встречам по префиксу имени («echo_a» и «echo_b» — одна встреча,
++«jitsi_*» — другая), остальные — каждое в своей встрече. Это важно для подавления эха:
++одинаковый текст в одной встрече может считаться эхом.
++
++--asr ключ=значение и --vad ключ=значение меняют настройки распознавания и нарезки
++(поля AsrConfig и SegmenterConfig). Пустой WAV без .json — поток без эталона: для него
++считаются только слова и скорость, а с --silver прошлый прогон служит эталоном
++(согласие двух настроек между собой).
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import json
++import os
++import statistics
++import sys
++import tempfile
++import time
++import wave
++from pathlib import Path
++
++import numpy as np
++
++HERE = Path(__file__).resolve().parent
++ROOT = HERE.parent
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(HERE))
++
++from score import edits, norm  # noqa: E402
++
++CHUNK = 1600                     # 100 мс, как присылает capture.js
++
++
++def load_wav(path: Path) -> np.ndarray:
++    with wave.open(str(path)) as w:
++        assert w.getframerate() == 16000 and w.getnchannels() == 1, path
++        return np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768
++
++
++def parse_kv(items: list[str]) -> dict:
++    out = {}
++    for it in items or []:
++        k, v = it.split("=", 1)
++        try:
++            out[k] = json.loads(v)
++        except json.JSONDecodeError:
++            out[k] = v
++    return out
++
++
++def group_of(name: str) -> str:
++    return name.split("_")[0] if name.startswith(("echo_", "jitsi_")) else name
++
++
++def pct(xs: list[float], q: float) -> float:
++    if not xs:
++        return 0.0
++    xs = sorted(xs)
++    return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))]
++
++
++async def run(args) -> dict:
++    tmp = Path(tempfile.mkdtemp(prefix="vm-bench-run-"))
++    os.environ["VM_DATA_DIR"] = str(tmp)
++    os.environ["VM_LIVE_PARTIALS"] = "1" if args.live else "0"
++    for k, v in parse_kv(args.env).items():
++        os.environ[f"VM_{k}"] = str(v)
++
++    import meetbot.meeting as mm
++    from meetbot import asr as asr_mod
++    from meetbot import vad as vad_mod
++
++    vad_over = parse_kv(args.vad)
++    asr_over = parse_kv(args.asr)
++    if vad_over:
++        base_cfg = vad_mod.SegmenterConfig
++        mm.SegmenterConfig = lambda **kw: base_cfg(**{**vad_over, **kw})
++        if hasattr(mm, "segmenter_config"):
++            orig_sc = mm.segmenter_config
++            mm.segmenter_config = lambda: base_cfg(**{**orig_sc().__dict__, **vad_over})
++    mm._Track._record = lambda self, t, pcm: None
++
++    if hasattr(asr_mod, "AsrConfig"):
++        cfg = asr_mod.AsrConfig.from_settings(urls=args.url.split(","), **asr_over)
++        tr = asr_mod.Transcriber(cfg)
++    else:
++        tr = asr_mod.Transcriber(args.url, "ru", int(asr_over.get("beam_size", 5)))
++    tr.start()
++
++    # Замер: сколько секунд распознавалась каждая реплика и когда VAD её закрыл.
++    proc: dict[int, float] = {}
++    orig_transcribe = tr.transcribe
++
++    async def timed(pcm, *a, **kw):
++        t0 = time.perf_counter()
++        try:
++            return await orig_transcribe(pcm, *a, **kw)
++        finally:
++            proc[id(pcm)] = time.perf_counter() - t0
++    tr.transcribe = timed
++
++    sets = Path(args.set)
++    names = args.cond.split(",") if args.cond else sorted(p.stem for p in sets.glob("*.wav"))
++    names = [n for n in names if n not in (args.skip or "").split(",")]
++    streams = []
++    for n in names:
++        tj = sets / f"{n}.json"
++        truth = json.loads(tj.read_text(encoding="utf-8")) if tj.exists() else None
++        streams.append({"name": n, "pcm": load_wav(sets / f"{n}.wav"), "truth": truth,
++                        "emits": {}, "group": group_of(n)})
++
++    meetings: dict[str, mm.Meeting] = {}
++    events: dict[str, list] = {}
++    wall0 = time.time()
++
++    def meeting_for(s) -> "mm.Meeting":
++        key = s["group"] if not args.live else (s["group"] if args.meetings == 0 else
++                                                 f"m{names.index(s['name']) % args.meetings}")
++        if key not in meetings:
++            m = mm.Meeting(f"bench-{key}", "https://bench/room", args.title, args.glossary,
++                           asr=tr, notes=None, browsers=None)
++            m.dir = tmp / key
++            m.started_at = wall0
++            m.status = "live"
++            meetings[key] = m
++            q = m.subscribe()
++            events[key] = []
++            async def drain(q=q, key=key):
++                while True:
++                    ev = await q.get()
++                    events[key].append((time.time() - wall0, ev))
++            asyncio.get_running_loop().create_task(drain())
++        return meetings[key]
++
++    for i, s in enumerate(streams):
++        s["pid"] = f"p{i}"
++        s["meeting"] = meeting_for(s)
++        s["meeting"].participant(s["pid"], s["name"].split("_")[-1].capitalize() if s["group"] != s["name"]
++                                 else ["Анна", "Игорь", "Марина", "Фёдор", "Степан", "Ольга"][i % 6])
++
++    def attach(s, clock):
++        m = s["meeting"]
++        m._on_audio(s["pid"], 0.0, np.zeros(0, np.float32))
++        track = m._tracks[s["pid"]]
++        orig = track.seg.on_utterance
++
++        def hook(u, s=s, orig=orig):
++            if u.final and len(u.pcm):
++                s["emits"][id(u.pcm)] = {"start": u.start, "end": u.end, "emit": clock(), "pcm_id": id(u.pcm)}
++            orig(u)
++        track.seg.on_utterance = hook
++
++    async def idle():
++        while any(m.pending > 0 for m in meetings.values()) or tr.pending() or getattr(tr, "busy", lambda: False)():
++            await asyncio.sleep(0.05)
++
++    samples = []
++    t_start = time.perf_counter()
++    if not args.live:
++        for s in streams:
++            pos = {"t": 0.0}
++            attach(s, lambda pos=pos: pos["t"])
++            pcm = s["pcm"]
++            for i in range(0, len(pcm), CHUNK):
++                pos["t"] = (i + CHUNK) / 16000
++                s["meeting"]._on_audio(s["pid"], i / 16000, pcm[i:i + CHUNK])
++                if i % (CHUNK * 50) == 0:
++                    await asyncio.sleep(0)
++            pos["t"] = len(pcm) / 16000 + 0.5
++            await idle()
++            s["meeting"]._tracks.pop(s["pid"]).close()
++            await idle()
++    else:
++        for s in streams:
++            attach(s, lambda: time.time() - wall0)
++
++        async def play(s):
++            pcm = s["pcm"]
++            for k, i in enumerate(range(0, len(pcm), CHUNK)):
++                delay = wall0 + (k + 1) * CHUNK / 16000 - time.time()
++                if delay > 0:
++                    await asyncio.sleep(delay)
++                s["meeting"]._on_audio(s["pid"], i / 16000, pcm[i:i + CHUNK])
++            s["meeting"]._tracks.pop(s["pid"]).close()
++
++        async def sample():
++            while True:
++                lag = tr.lag() if hasattr(tr, "lag") else None
++                samples.append({"t": round(time.time() - wall0, 2), "queue": tr.pending(), "lag": lag})
++                await asyncio.sleep(0.5)
++        smp = asyncio.create_task(sample())
++        await asyncio.gather(*(play(s) for s in streams))
++        await idle()
++        smp.cancel()
++    wall = time.perf_counter() - t_start
++    await asyncio.sleep(0.1)
++
++    # --- оценка -------------------------------------------------------------------
++    silver = {}
++    if args.silver:
++        silver = {c["name"]: c["hyp"] for c in json.loads(Path(args.silver).read_text())["conds"]}
++    out = []
++    for s in streams:
++        m = s["meeting"]
++        segs = sorted((x for x in m.segments if x["speaker_id"] == s["pid"]), key=lambda x: x["start"])
++        hyp_text = " ".join(x["text"] for x in segs)
++        hyp = norm(hyp_text)
++        truth = s["truth"]
++        if truth is None and s["name"] in silver:
++            ref_text = silver[s["name"]]
++        else:
++            ref_text = " ".join(t["text"] for t in truth or [])
++        ref = norm(ref_text)
++        err = edits(ref, hyp) if ref or truth is not None else None
++        ghost = 0
++        if truth and not any(t.get("whole") for t in truth):
++            for x in segs:
++                if not any(min(x["end"], t["end"] + 0.6) - max(x["start"], t["start"] - 0.6) > 0 for t in truth):
++                    ghost += len(norm(x["text"]))
++        elif truth == []:
++            ghost = len(hyp)
++        # Задержка: от конца сказанной фразы до текста.
++        emits = sorted(s["emits"].values(), key=lambda e: e["emit"])
++        delays, lat = [], []
++        procs = [proc[e["pcm_id"]] for e in emits if e["pcm_id"] in proc]
++        if truth and not any(t.get("whole") for t in truth):
++            for t in truth:
++                e = next((e for e in emits if e["emit"] >= t["end"] and e["end"] > t["start"]), None)
++                if e is None:
++                    continue
++                delays.append(e["emit"] - t["end"])
++                if not args.live:
++                    lat.append(e["emit"] - t["end"] + proc.get(e["pcm_id"], 0.0))
++        if args.live:
++            lat = [x["end_lag"] for x in []]
++            seg_lat = [ev["t"] - ev["segment"]["end"] for t_, ev in events[next(k for k, v in meetings.items() if v is m)]
++                       if ev.get("type") == "segment" and ev["segment"]["speaker_id"] == s["pid"]]
++            # Задержка в живом режиме: момент появления текста минус конец эталонной фразы.
++            for t in truth or []:
++                if t.get("whole"):
++                    continue
++                cands = [ev for t_, ev in events[next(k for k, v in meetings.items() if v is m)]
++                         if ev.get("type") == "segment" and ev["segment"]["speaker_id"] == s["pid"]
++                         and ev["segment"]["end"] > t["start"] and ev["segment"]["start"] < t["end"]]
++                if cands:
++                    lat.append(max(ev["t"] for ev in cands) - t["end"])
++            parts = [ev for t_, ev in events[next(k for k, v in meetings.items() if v is m)]
++                     if ev.get("type") == "partial" and ev.get("id") == s["pid"] and ev.get("text")]
++        row = {
++            "name": s["name"], "ref_words": len(ref), "errors": err,
++            "wer": round(100 * err / len(ref), 2) if err is not None and ref else None,
++            "hyp_words": len(hyp), "ghost_words": ghost, "segments": len(segs),
++            "endpoint_mean": round(statistics.mean(delays), 3) if delays else None,
++            "latency_mean": round(statistics.mean(lat), 3) if lat else None,
++            "latency_p90": round(pct(lat, 0.9), 3) if lat else None,
++            "proc_mean": round(statistics.mean(procs), 3) if procs else None,
++            "audio_sec": round(len(s["pcm"]) / 16000, 1),
++            "hyp": hyp_text, "ref": ref_text,
++        }
++        if args.live:
++            row["partials"] = len(parts)
++        out.append(row)
++        if args.verbose and truth and not any(t.get("whole") for t in truth):
++            for t in truth:
++                hs = [x for x in segs if min(x["end"], t["end"]) - max(x["start"], t["start"]) > 0]
++                h = norm(" ".join(x["text"] for x in hs))
++                r = norm(t["text"])
++                e = edits(r, h)
++                if e:
++                    print(f"  [{s['name']}] {e} ош.\n     эталон: {' '.join(r)}\n     вышло:  {' '.join(h)}")
++        elif args.verbose and err:
++            print(f"  [{s['name']}] {err} ош.\n     эталон: {' '.join(ref)}\n     вышло:  {' '.join(hyp)}")
++
++    res = {"label": args.label, "url": args.url, "live": args.live, "asr": asr_over, "vad": vad_over,
++           "env": parse_kv(args.env), "wall": round(wall, 1), "busy": round(tr.busy_seconds, 1),
++           "audio": round(tr.audio_seconds, 1), "conds": out, "samples": samples}
++    if hasattr(tr, "stats"):
++        res["stats"] = tr.stats()
++    await tr.close()
++    return res
++
++
++def summarize(res: dict) -> None:
++    rows = res["conds"]
++    print(f"\n== {res['label']}  asr={res['asr']} vad={res['vad']} env={res.get('env')}")
++    print(f"{'условие':14s} {'WER%':>6s} {'ош/слов':>9s} {'лишн':>5s} {'VAD,с':>6s} {'задерж':>7s} {'p90':>6s} {'расп,с':>7s}")
++    tot_e = tot_w = 0
++    for r in rows:
++        if r["wer"] is not None:
++            tot_e += r["errors"]
++            tot_w += r["ref_words"]
++        f = lambda x, d=2: "—" if x is None else f"{x:.{d}f}"
++        print(f"{r['name']:14s} {f(r['wer'], 1):>6s} {str(r['errors']) + '/' + str(r['ref_words']):>9s} "
++              f"{r['ghost_words']:>5d} {f(r['endpoint_mean'])} {f(r['latency_mean']):>7s} {f(r['latency_p90']):>6s} "
++              f"{f(r['proc_mean']):>7s}" + (f"  частичных {r['partials']}" if "partials" in r else ""))
++    print(f"{'ИТОГО':14s} {100 * tot_e / max(1, tot_w):6.1f} {tot_e}/{tot_w}   "
++          f"распознавание {res['busy']} с на {res['audio']} с звука (RTF {res['busy'] / max(1e-9, res['audio']):.3f}), "
++          f"прогон {res['wall']} с")
++    if res.get("samples"):
++        q = [s["queue"] for s in res["samples"]]
++        lags = [s["lag"] for s in res["samples"] if s["lag"] is not None]
++        print(f"очередь: макс {max(q)}, средн {statistics.mean(q):.2f}" +
++              (f"; отставание: макс {max(lags):.1f} с, средн {statistics.mean(lags):.2f} с" if lags else ""))
++
++
++def compare(paths: list[str]) -> None:
++    runs = [json.loads(Path(p).read_text()) for p in paths]
++    names = [c["name"] for c in runs[0]["conds"]]
++    print(f"{'условие':14s} " + " ".join(f"{r['label'][:14]:>14s}" for r in runs))
++    for n in names:
++        cells = []
++        for r in runs:
++            c = next((c for c in r["conds"] if c["name"] == n), None)
++            if c is None:
++                cells.append("—")
++            elif c["wer"] is None:
++                cells.append(f"+{c['ghost_words']}сл")
++            else:
++                cells.append(f"{c['wer']:.1f}" + (f" +{c['ghost_words']}" if c["ghost_words"] else ""))
++        print(f"{n:14s} " + " ".join(f"{x:>14s}" for x in cells))
++    for key, title in (("wer", "WER всего"), ("lat", "задержка"), ("rtf", "RTF")):
++        cells = []
++        for r in runs:
++            cs = [c for c in r["conds"] if c["wer"] is not None]
++            if key == "wer":
++                cells.append(f"{100 * sum(c['errors'] for c in cs) / max(1, sum(c['ref_words'] for c in cs)):.2f}")
++            elif key == "lat":
++                ls = [c["latency_mean"] for c in r["conds"] if c["latency_mean"] is not None]
++                cells.append(f"{statistics.mean(ls):.2f}" if ls else "—")
++            else:
++                cells.append(f"{r['busy'] / max(1e-9, r['audio']):.3f}")
++        print(f"{title:14s} " + " ".join(f"{x:>14s}" for x in cells))
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--url", default="http://127.0.0.1:8188", help="whisper-server (несколько — через запятую)")
++    ap.add_argument("--set", default=str(ROOT / "data" / "bench"))
++    ap.add_argument("--cond", default="", help="условия через запятую (по умолчанию все)")
++    ap.add_argument("--skip", default="")
++    ap.add_argument("--live", action="store_true")
++    ap.add_argument("--meetings", type=int, default=0, help="в --live: разложить потоки по N встречам")
++    ap.add_argument("--asr", nargs="*", default=[])
++    ap.add_argument("--vad", nargs="*", default=[])
++    ap.add_argument("--env", nargs="*", default=[], help="переменные VM_* для meetbot.config")
++    ap.add_argument("--title", default="Планёрка")
++    ap.add_argument("--glossary", default="СибСенсор, VoiceMind")
++    ap.add_argument("--silver", default="", help="прогон, который считать эталоном для потоков без .json")
++    ap.add_argument("--label", default="run")
++    ap.add_argument("--verbose", "-v", action="store_true")
++    ap.add_argument("--compare", nargs="+")
++    args = ap.parse_args()
++    if args.compare:
++        compare(args.compare)
++        return
++    res = asyncio.run(run(args))
++    summarize(res)
++    out = Path(args.set) / "results"
++    out.mkdir(parents=True, exist_ok=True)
++    (out / f"{args.label}.json").write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/make_testset.py b/tools/make_testset.py
+new file mode 100644
+index 0000000..7124855
+--- /dev/null
++++ b/tools/make_testset.py
+@@ -0,0 +1,368 @@
++"""Тестовый набор для tools/bench_asr.py: потоки «участников» с эталонным текстом.
++
++    python tools/make_testset.py [data/bench]
++
++Речь озвучивает `say -v Milena` (macOS), потом её портим так, как портит жизнь:
++шум вентилятора, клавиатура, гул голосов, эхо комнаты, тихий микрофон, телефонная
++полоса 8 кГц. Плюс длинный монолог без пауз, короткие ответы, числа и английские
++термины, поток вообще без речи (кашель, щелчки, музыка) и эхо чужого голоса в микрофоне.
++Если на этой машине уже были встречи из tools/fake_meeting.py — их звук, прошедший
++через настоящий Jitsi (Opus, WebRTC), тоже идёт в набор.
++
++На выходе для каждого условия <имя>.wav (16 кГц, моно) и <имя>.json:
++[{"text", "start", "end"}, …] — что и когда сказано.
++"""
++
++from __future__ import annotations
++
++import json
++import subprocess
++import sys
++import tempfile
++import wave
++from pathlib import Path
++
++import numpy as np
++
++SR = 16000
++HERE = Path(__file__).resolve().parent
++ROOT = HERE.parent
++RNG = np.random.default_rng(20261020)
++
++# Обычные реплики планёрки: имена, даты, суммы, термины.
++MEETING = [
++    "Коллеги, давайте начнём. Сегодня на повестке релиз мобильного приложения и бюджет на следующий квартал.",
++    "По релизу всё по плану, сборку отправим на проверку в четверг, двадцать второго октября.",
++    "Фёдор, у тебя получилось поднять тестовый сервер для СибСенсора?",
++    "Да, сервер работает, но нагрузку мы пока проверили только на пятидесяти пользователях.",
++    "Этого мало. Давай до конца недели прогоним хотя бы пятьсот одновременных подключений.",
++    "Хорошо, я поговорю с Анной, она писала скрипты для нагрузочного тестирования весной.",
++    "Теперь по бюджету. На серверы уходит примерно сорок две тысячи рублей в месяц.",
++    "Можно сэкономить, если перенести резервные копии в холодное хранилище.",
++    "Согласен, но тогда восстановление займёт несколько часов, это надо согласовать с клиентом.",
++    "Записываю: Степан готовит сравнение тарифов до вторника.",
++    "И последнее: в среду в пятнадцать ноль-ноль встреча с заказчиком, нужна короткая презентация.",
++    "Презентацию сделаю я, пришлю черновик завтра утром.",
++]
++
++NUMBERS = [
++    "Конверсия выросла с трёх с половиной до пяти процентов за две недели.",
++    "Договор подписали девятнадцатого октября две тысячи двадцать шестого года.",
++    "Нам нужно двенадцать лицензий по семь тысяч восемьсот рублей каждая.",
++    "Звонок назначен на десять тридцать, потом ещё один в четырнадцать часов.",
++    "В пилоте участвуют сто двадцать пять человек из трёх филиалов.",
++    "Средняя задержка ответа сейчас двести сорок миллисекунд, цель — меньше ста.",
++    "Первый этап закончим к первому ноября, второй — к пятнадцатому декабря.",
++    "Бюджет проекта полтора миллиона рублей, из них треть уже потрачена.",
++]
++
++ENGLISH = [
++    "Я открыл pull request, посмотри, пожалуйста, до вечера.",
++    "Мы развернули всё в Kubernetes, но Docker образ пока весит два гигабайта.",
++    "Задачу заведу в Jira и назначу на product owner.",
++    "После деплоя упал API авторизации, откатили за пять минут.",
++    "Давайте сделаем демо на Zoom, а запись выложим в Confluence.",
++    "Фронтенд на React, бэкенд на Python и FastAPI.",
++]
++
++SHORT = ["Да.", "Угу.", "Нет, не согласен.", "Спасибо.", "Хорошо.", "Ок.", "Нет.",
++         "Ага, понял.", "Конечно.", "Подожди секунду.", "Да, давай.", "Не знаю."]
++
++# Монолог: говорят подряд, паузы только на вдох.
++LONG = [
++    "Хочу подробно рассказать, как мы пришли к текущей архитектуре, потому что вопрос возникает постоянно.",
++    "Изначально всё работало на одном сервере, и база данных стояла там же, где и приложение.",
++    "Когда пользователей стало больше тысячи, начались задержки, особенно по вечерам, в часы пик.",
++    "Мы вынесли базу на отдельную машину, добавили кэш и очередь для фоновых задач.",
++    "Это помогло примерно на полгода, но потом упёрлись в запись на диск при формировании отчётов.",
++    "Тогда отчёты стали считать ночью, а днём пользователи видят вчерашние данные, и это всех устроило.",
++    "Следующий шаг — разделить сервис уведомлений и основное приложение, чтобы падение одного не роняло другое.",
++    "Мы оценили работу примерно в три недели для двух разработчиков, плюс неделя на тестирование.",
++    "Риски есть: миграция данных, совместимость со старыми версиями мобильного клиента и обучение поддержки.",
++    "Поэтому я предлагаю делать переход постепенно, сначала на десяти процентах пользователей.",
++    "Если за неделю серьёзных ошибок не будет, расширяем до половины, а потом и на всех.",
++    "Отдельно хочу сказать спасибо команде эксплуатации, без них мы бы не справились так быстро.",
++    "Теперь о сроках. Первую часть работ начинаем со следующего понедельника и заканчиваем к концу месяца.",
++    "Параллельно Ольга обновляет документацию, а Максим готовит план отката на случай проблем.",
++    "Мониторинг тоже придётся доработать: сейчас мы узнаём о сбоях от пользователей, а не от системы.",
++    "Я хочу, чтобы дежурный получал сообщение в течение минуты после того, как что-то сломалось.",
++    "Для этого настроим проверки каждые тридцать секунд и отдельный канал для оповещений.",
++    "Ещё одна важная вещь — нагрузочное тестирование перед каждым крупным обновлением.",
++    "В прошлый раз мы пропустили этот шаг и потом два дня разбирались с медленными запросами.",
++    "Бюджет на всё это уже согласован, дополнительных расходов не потребуется.",
++    "Если коротко: переходим постепенно, следим за метриками и не торопимся с последним шагом.",
++    "Вопросы можно задавать сейчас или написать мне в рабочий чат после встречи.",
++]
++
++
++def say(text: str, rate: int, tmp: Path) -> np.ndarray:
++    out = tmp / "s.wav"
++    subprocess.run(["say", "-v", "Milena", "-r", str(rate), "-o", str(out),
++                    f"--data-format=LEI16@{SR}", text], check=True)
++    with wave.open(str(out)) as w:
++        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768
++    return trim(pcm)
++
++
++def trim(pcm: np.ndarray, thr: float = 1e-3) -> np.ndarray:
++    idx = np.flatnonzero(np.abs(pcm) > thr)
++    return pcm[idx[0]:idx[-1] + 1] if len(idx) else pcm
++
++
++def rms(x: np.ndarray) -> float:
++    return float(np.sqrt(np.mean(x.astype(np.float64) ** 2) + 1e-12))
++
++
++def place(lines: list[str], tmp: Path, gaps=(0.9, 2.0), lead=1.0, tail=1.5,
++          rates=(170, 185, 200)) -> tuple[np.ndarray, list[dict]]:
++    """Склеивает реплики в один поток с паузами, возвращает звук и эталон."""
++    chunks, truth, t = [np.zeros(int(lead * SR), np.float32)], [], lead
++    for i, text in enumerate(lines):
++        pcm = say(text, rates[i % len(rates)], tmp)
++        truth.append({"text": text, "start": round(t, 3), "end": round(t + len(pcm) / SR, 3)})
++        chunks.append(pcm)
++        t += len(pcm) / SR
++        gap = float(RNG.uniform(*gaps))
++        chunks.append(np.zeros(int(gap * SR), np.float32))
++        t += int(gap * SR) / SR
++    chunks.append(np.zeros(int(tail * SR), np.float32))
++    return np.concatenate(chunks), truth
++
++
++# --- порча звука ---------------------------------------------------------------
++
++def colored_noise(n: int, power: float) -> np.ndarray:
++    """power=1 — розовый (гул вентилятора), 2 — коричневый."""
++    spec = np.fft.rfft(RNG.standard_normal(n))
++    f = np.fft.rfftfreq(n, 1 / SR)
++    f[0] = f[1]
++    spec /= f ** (power / 2)
++    x = np.fft.irfft(spec, n)
++    return (x / rms(x)).astype(np.float32)
++
++
++def fan(n: int) -> np.ndarray:
++    x = colored_noise(n, 1.0)
++    t = np.arange(n) / SR
++    hum = 0.3 * np.sin(2 * np.pi * 100 * t) + 0.15 * np.sin(2 * np.pi * 200 * t)
++    x = x + hum
++    return (x / rms(x)).astype(np.float32)
++
++
++def keyboard(n: int) -> np.ndarray:
++    """Щелчки клавиш: короткие затухающие всплески, 4–8 в секунду, пачками."""
++    x = 0.05 * RNG.standard_normal(n).astype(np.float32)
++    click_len = int(0.012 * SR)
++    env = np.exp(-np.arange(click_len) / (0.002 * SR)).astype(np.float32)
++    t = 0
++    while t < n - click_len:
++        burst = RNG.uniform(0.5, 3.0)
++        end = min(n - click_len, t + int(burst * SR))
++        while t < end:
++            c = RNG.standard_normal(click_len).astype(np.float32) * env * RNG.uniform(0.5, 1.5)
++            x[t:t + click_len] += c
++            t += int(RNG.uniform(0.08, 0.25) * SR)
++        t += int(RNG.uniform(0.3, 2.0) * SR)
++    return x / rms(x)
++
++
++def babble(n: int, tmp: Path) -> np.ndarray:
++    """Гул голосов: шесть «соседей» говорят одновременно (речь задом наперёд, чтобы не было слов)."""
++    src = [say(s, 190, tmp)[::-1] for s in MEETING[:6] + LONG[:4]]
++    out = np.zeros(n, np.float32)
++    for k in range(6):
++        pos = int(RNG.uniform(0, 2) * SR)
++        while pos < n:
++            s = src[int(RNG.integers(len(src)))]
++            m = min(len(s), n - pos)
++            out[pos:pos + m] += s[:m] * RNG.uniform(0.6, 1.0)
++            pos += m + int(RNG.uniform(0.1, 0.6) * SR)
++    return out / rms(out)
++
++
++def mix(speech: np.ndarray, noise: np.ndarray, snr_db: float) -> np.ndarray:
++    voiced = speech[np.abs(speech) > 1e-3]
++    gain = rms(voiced) / (10 ** (snr_db / 20))
++    return (speech + noise[:len(speech)] * gain).astype(np.float32)
++
++
++def reverb(x: np.ndarray, rt60: float = 0.6, wet: float = 0.6) -> np.ndarray:
++    n = int(rt60 * 1.2 * SR)
++    t = np.arange(n) / SR
++    ir = RNG.standard_normal(n) * np.exp(-6.91 * t / rt60)
++    ir[:int(0.005 * SR)] = 0
++    ir = ir / np.sqrt(np.sum(ir ** 2)) * wet
++    ir[0] = 1.0
++    m = len(x) + n - 1
++    y = np.fft.irfft(np.fft.rfft(x, m) * np.fft.rfft(ir, m), m)[:len(x)]
++    return (y * rms(x) / rms(y)).astype(np.float32)
++
++
++def bandpass(x: np.ndarray, lo: float, hi: float) -> np.ndarray:
++    spec = np.fft.rfft(x)
++    f = np.fft.rfftfreq(len(x), 1 / SR)
++    spec[(f < lo) | (f > hi)] = 0
++    return np.fft.irfft(spec, len(x)).astype(np.float32)
++
++
++def telephone(x: np.ndarray) -> np.ndarray:
++    """Полоса 300–3400 Гц и 8-битный μ-закон, как в обычной телефонии."""
++    y = bandpass(x, 300, 3400)
++    y = y / max(1e-6, np.max(np.abs(y))) * 0.8
++    mu = 255.0
++    c = np.sign(y) * np.log1p(mu * np.abs(y)) / np.log1p(mu)
++    c = np.round(c * 127) / 127
++    y = np.sign(c) * ((1 + mu) ** np.abs(c) - 1) / mu
++    return (y + 0.003 * RNG.standard_normal(len(y))).astype(np.float32)
++
++
++def at_level(x: np.ndarray, dbfs: float) -> np.ndarray:
++    voiced = x[np.abs(x) > 1e-4]
++    return (x * (10 ** (dbfs / 20)) / rms(voiced if len(voiced) else x)).astype(np.float32)
++
++
++def nonspeech(seconds: float) -> np.ndarray:
++    """Без речи: фон, кашель, щелчки мыши, вдохи, короткая музыка, стук."""
++    n = int(seconds * SR)
++    x = 0.004 * colored_noise(n, 1.0)
++    t = 1.0
++    events = ["cough", "click", "breath", "music", "knock", "cough", "breath", "music"]
++    k = 0
++    while t < seconds - 3:
++        kind = events[k % len(events)]
++        k += 1
++        i = int(t * SR)
++        if kind == "cough":
++            for _ in range(int(RNG.integers(1, 3))):
++                ln = int(0.25 * SR)
++                env = np.exp(-np.arange(ln) / (0.06 * SR))
++                burst = bandpass(RNG.standard_normal(ln).astype(np.float32), 200, 3000) * env * 0.4
++                x[i:i + ln] += burst.astype(np.float32)
++                i += int(0.35 * SR)
++            t += 3.0
++        elif kind == "click":
++            for _ in range(5):
++                ln = int(0.006 * SR)
++                x[i:i + ln] += (RNG.standard_normal(ln) * 0.3).astype(np.float32)
++                i += int(RNG.uniform(0.3, 0.8) * SR)
++            t += 4.0
++        elif kind == "breath":
++            ln = int(0.7 * SR)
++            env = np.sin(np.linspace(0, np.pi, ln)) ** 2
++            x[i:i + ln] += (bandpass(RNG.standard_normal(ln).astype(np.float32), 500, 6000) * env * 0.05)
++            t += 3.0
++        elif kind == "music":
++            ln = int(4.0 * SR)
++            tt = np.arange(ln) / SR
++            notes = [261.6, 329.6, 392.0, 523.3]
++            y = np.zeros(ln)
++            for j, f0 in enumerate(notes):
++                seg = (tt >= j) & (tt < j + 1.0)
++                y[seg] = sum(np.sin(2 * np.pi * f0 * h * tt[seg]) / h for h in (1, 2, 3))
++            y *= 0.08 * np.minimum(1, np.minimum(tt, 4 - tt) * 10)
++            x[i:i + ln] += y.astype(np.float32)
++            t += 6.0
++        elif kind == "knock":
++            for _ in range(3):
++                ln = int(0.05 * SR)
++                env = np.exp(-np.arange(ln) / (0.008 * SR))
++                x[i:i + ln] += (np.sin(2 * np.pi * 150 * np.arange(ln) / SR) * env * 0.5).astype(np.float32)
++                i += int(0.25 * SR)
++            t += 3.0
++    return x
++
++
++# --- набор -------------------------------------------------------------------------
++
++def write(out: Path, name: str, pcm: np.ndarray, truth: list[dict]) -> None:
++    pcm = np.clip(pcm, -1, 1)
++    with wave.open(str(out / f"{name}.wav"), "wb") as w:
++        w.setnchannels(1)
++        w.setsampwidth(2)
++        w.setframerate(SR)
++        w.writeframes((pcm * 32767).astype("<i2").tobytes())
++    (out / f"{name}.json").write_text(json.dumps(truth, ensure_ascii=False, indent=1), encoding="utf-8")
++    words = sum(len(t["text"].split()) for t in truth)
++    print(f"  {name:10s} {len(pcm) / SR:6.1f} с, {len(truth):2d} реплик, {words:3d} слов", file=sys.stderr)
++
++
++def jitsi(out: Path) -> None:
++    """Звук встреч tools/fake_meeting.py, прошедший через Jitsi: эталон — сценарий."""
++    from fake_meeting import parse_script  # noqa: E402  (tools/ на sys.path)
++
++    script = parse_script(HERE / "scripts" / "planerka.txt")
++    for base in (ROOT / "data" / "meetings", ROOT.parent / "meet" / "data" / "meetings",
++                 Path.home() / "voicemind" / "meet" / "data" / "meetings"):
++        for mj in sorted(base.glob("*/meeting.json"), reverse=True):
++            d = json.loads(mj.read_text(encoding="utf-8"))
++            names = {p["id"]: p["name"] for p in d.get("participants", [])}
++            if sorted(names.values()) != ["Анна", "Игорь", "Марина"]:
++                continue
++            segs = d.get("transcript", [])
++            for pid, name in names.items():
++                wav = mj.parent / "audio" / f"{pid}.wav"
++                lines = [t for who, t in script if who == name]
++                if not wav.exists() or not lines:
++                    return
++                with wave.open(str(wav)) as w:
++                    pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768
++                # Времена реплик берём из расшифровки бота (точнее не знаем), текст — из сценария.
++                mine = [s for s in segs if s["speaker_id"] == pid]
++                truth = [{"text": " ".join(lines), "start": mine[0]["start"] if mine else 0.0,
++                          "end": mine[-1]["end"] if mine else len(pcm) / SR, "whole": True}]
++                write(out, f"jitsi_{name.lower()}", pcm, truth)
++            return
++
++
++def main() -> None:
++    out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "data" / "bench"
++    out.mkdir(parents=True, exist_ok=True)
++    tmp = Path(tempfile.mkdtemp(prefix="vm-bench-"))
++    print(f"Готовлю набор в {out}…", file=sys.stderr)
++
++    clean, t_clean = place(MEETING, tmp)
++    write(out, "clean", at_level(clean, -24), t_clean)
++    pcm, t = place(NUMBERS, tmp)
++    write(out, "numbers", at_level(pcm, -24), t)
++    pcm, t = place(ENGLISH, tmp)
++    write(out, "english", at_level(pcm, -24), t)
++    pcm, t = place(SHORT, tmp, gaps=(1.5, 3.0), rates=(180, 200))
++    pcm = at_level(pcm, -24)
++    write(out, "short", mix(pcm, fan(len(pcm)), 25), t)
++    pcm, t = place(LONG, tmp, gaps=(0.18, 0.40), rates=(185,))
++    write(out, "long", at_level(pcm, -24), t)
++
++    base = at_level(clean, -24)
++    write(out, "fan10", mix(base, fan(len(base)), 10), t_clean)
++    write(out, "keys", mix(base, keyboard(len(base)), 12), t_clean)
++    write(out, "babble", mix(base, babble(len(base), tmp), 8), t_clean)
++    write(out, "reverb", reverb(base, 0.7, 0.8), t_clean)
++    write(out, "quiet", at_level(clean, -45) + colored_noise(len(clean), 1.0) * 10 ** (-72 / 20), t_clean)
++    write(out, "phone", telephone(mix(base, fan(len(base)), 25)), t_clean)
++    write(out, "nonspeech", nonspeech(60.0), [])
++
++    # Эхо: второй участник без наушников, его микрофон ловит первого (тише, с задержкой
++    # и комнатой), а между этим он говорит сам.
++    a, ta = place(MEETING[:6], tmp, gaps=(3.5, 5.0))
++    b_own = [say(s, 200, tmp) for s in SHORT[2:5] + ["Я думаю, стоит подождать до среды."]]
++    b = np.zeros(len(a), np.float32)
++    delay = int(0.18 * SR)
++    b[delay:] += reverb(a, 0.5, 0.9)[:len(a) - delay] * 0.12
++    tb = []
++    for k, (seg, pcm_b) in enumerate(zip(ta, b_own)):
++        s = seg["end"] + 1.0
++        i = int(s * SR)
++        b[i:i + len(pcm_b)] += pcm_b
++        tb.append({"text": (SHORT[2:5] + ["Я думаю, стоит подождать до среды."])[k],
++                   "start": round(s, 3), "end": round(s + len(pcm_b) / SR, 3)})
++    g = 10 ** (-24 / 20) / rms(a[np.abs(a) > 1e-4])
++    write(out, "echo_a", a * g, ta)
++    write(out, "echo_b", b * g, tb)
++
++    jitsi(out)
++    print("Готово", file=sys.stderr)
++
++
++if __name__ == "__main__":
++    sys.path.insert(0, str(HERE))
++    main()
+diff --git a/tools/score.py b/tools/score.py
+index 1b1ead6..a54d5e7 100644
+--- a/tools/score.py
++++ b/tools/score.py
+@@ -4,6 +4,11 @@
+ 
+ truth.json пишет tools/fake_meeting.py --truth. Реплики сопоставляются по времени:
+ у каждой реплики сценария берутся куски расшифровки, которые на неё приходятся.
++
++Текст перед сравнением нормализуется (norm): регистр, ё/е, пунктуация и — главное —
++числа. Whisper пишет «3,5 тысячи», «26-го», «15:00», в сценарии — «три с половиной
++тысячи», «двадцать шестого», «пятнадцать ноль-ноль». Это одно и то же, поэтому обе
++стороны приводятся к цифрам: иначе WER наказывает модель за правильный ответ.
+ """
+ 
+ from __future__ import annotations
+@@ -12,11 +17,124 @@ import json
+ import re
+ import sys
+ 
++# --- числа словами -------------------------------------------------------------
++
++_ADJ = r"(?:ый|ий|ой|ого|его|ому|ему|ым|им|ом|ем|ая|яя|ую|юю|ое|ее|ые|ие|ых|их|ыми|ими)"
++# (шаблон, значение, разряд): 1 — единицы и 11–19, 2 — десятки, 3 — сотни.
++_NUM_WORDS: list[tuple[str, float, int]] = [
++    (r"нол[ьяюе]|нул[ьяюе]|нол[её]м|нул[её]м|нулев" + _ADJ, 0, 1),
++    (r"один|одна|одно|одн(?:ого|ой|ому|им|у|их|ими|и)|перв" + _ADJ, 1, 1),
++    (r"два|две|двух|двум|двумя|втор" + _ADJ, 2, 1),
++    (r"три|тр[её]х|тр[её]м|тремя|трет(?:ий|ьего|ьему|ьим|ьем|ья|ьей|ью|ье|ьи|ьих|ьими)", 3, 1),
++    (r"четыре|четыр[её]х|четыр[её]м|четырьмя|четв[её]рт" + _ADJ, 4, 1),
++    (r"пять|пяти|пятью|пят" + _ADJ, 5, 1),
++    (r"шесть|шести|шестью|шест" + _ADJ, 6, 1),
++    (r"семь|семи|семью|седьм" + _ADJ, 7, 1),
++    (r"восемь|восьми|восемью|восьмью|восьм" + _ADJ, 8, 1),
++    (r"девять|девяти|девятью|девят" + _ADJ, 9, 1),
++    (r"десять|десяти|десятью|десят" + _ADJ, 10, 1),
++]
++for _i, _stem in enumerate(["одиннадцат", "двенадцат", "тринадцат", "четырнадцат", "пятнадцат",
++                            "шестнадцат", "семнадцат", "восемнадцат", "девятнадцат"], 11):
++    _NUM_WORDS.append((_stem + r"(?:ь|и|ью|" + _ADJ[3:-1] + ")", _i, 1))
++_NUM_WORDS += [
++    (r"двадцат(?:ь|и|ью|" + _ADJ[3:-1] + ")", 20, 2),
++    (r"тридцат(?:ь|и|ью|" + _ADJ[3:-1] + ")", 30, 2),
++    (r"сорок|сорока|сороков" + _ADJ, 40, 2),
++    (r"пятьдесят|пятидесяти|пятьюдесятью|пятидесят" + _ADJ, 50, 2),
++    (r"шестьдесят|шестидесяти|шестьюдесятью|шестидесят" + _ADJ, 60, 2),
++    (r"семьдесят|семидесяти|семьюдесятью|семидесят" + _ADJ, 70, 2),
++    (r"восемьдесят|восьмидесяти|восемьюдесятью|восьмидесят" + _ADJ, 80, 2),
++    (r"девяносто|девяноста|девяност" + _ADJ, 90, 2),
++    (r"сто|ста|сот" + _ADJ, 100, 3),
++    (r"двести|двухсот|двумстам|двумястами|двухсот" + _ADJ, 200, 3),
++    (r"триста|тр[её]хсот|тр[её]мстам|тремястами|тр[её]хсот" + _ADJ, 300, 3),
++    (r"четыреста|четыр[её]хсот|четыр[её]мстам|четырьмястами|четыр[её]хсот" + _ADJ, 400, 3),
++]
++for _i, (_nom, _gen) in enumerate([("пятьсот", "пятисот"), ("шестьсот", "шестисот"), ("семьсот", "семисот"),
++                                   ("восемьсот", "восьмисот"), ("девятьсот", "девятисот")], 5):
++    _NUM_WORDS.append((f"{_nom}|{_gen}|{_gen[:-3]}стам|{_gen[:-3]}стами|{_gen}" + _ADJ, _i * 100, 3))
++_NUM_RE = [(re.compile(f"^(?:{p})$"), v, o) for p, v, o in _NUM_WORDS]
++_MULT = [(re.compile(r"^тысяч(?:а|и|у|ей|ам|ами|ах|ный|ного|ном|ное|ная|ную|ные|ных)?$"), 1000),
++         (re.compile(r"^тыс$"), 1000),
++         (re.compile(r"^миллион(?:а|у|ом|е|ы|ов|ам|ами|ах|ный|ного)?$|^млн$"), 1_000_000),
++         (re.compile(r"^миллиард(?:а|у|ом|е|ы|ов|ам|ами|ах|ный|ного)?$|^млрд$"), 1_000_000_000)]
++_HALF = re.compile(r"^(?:полтора|полторы|полутора)$")
++def _word_num(w: str) -> tuple[float, int] | None:
++    for rx, v, o in _NUM_RE:
++        if rx.match(w):
++            return v, o
++    return None
++
++
++def _fmt(x: float) -> str:
++    return str(int(x)) if float(x).is_integer() else f"{x:g}"
++
++
++def numbers_to_digits(words: list[str]) -> list[str]:
++    """«две тысячи двадцать шестого» → «2026», «три с половиной» → «3.5», «3.5 тысячи» → «3500»."""
++    out: list[str] = []
++    total = cur = 0.0
++    order = 9                      # разряд последнего слова: следующее должно быть младше
++    active = False
++    last_mult = 10 ** 12
++
++    def flush() -> None:
++        nonlocal total, cur, order, active, last_mult
++        if active:
++            out.append(_fmt(total + cur))
++        total = cur = 0.0
++        order, active, last_mult = 9, False, 10 ** 12
++
++    i = 0
++    while i < len(words):
++        w = words[i]
++        num = _word_num(w)
++        if num is None and re.fullmatch(r"\d+(?:\.\d+)?", w):
++            num = (float(w), 0)                 # цифры: дальше может быть только множитель
++        if num is not None:
++            v, o = num
++            if active and (o == 0 or o >= order):
++                flush()                         # «десять тридцать» — два числа, а не сорок
++            cur += v
++            order = o if o else -1
++            active = True
++        elif _HALF.match(w):
++            flush()
++            cur, order, active = 1.5, -1, True
++        elif active and w == "с" and i + 1 < len(words) and words[i + 1].startswith("половин"):
++            cur += 0.5
++            order = -1
++            i += 1
++        elif (mult := next((m for rx, m in _MULT if rx.match(w)), None)) is not None:
++            if not (active and mult < last_mult):
++                flush()                         # «тысяча» без числа — тоже 1000
++                active = True
++            total += (cur or 1) * mult
++            cur, order, last_mult = 0.0, 9, mult
++        else:
++            flush()
++            out.append(w)
++        i += 1
++    flush()
++    return out
++
+ 
+ def norm(text: str) -> list[str]:
+     text = text.lower().replace("ё", "е")
+-    text = re.sub(r"[^\w\s-]", " ", text)
+-    return text.replace("-", " ").split()
++    text = text.replace("%", " процент ")
++    text = re.sub(r"(?<=\d)[   ](?=\d{3}\b)", "", text)        # «3 500» → «3500»
++    text = re.sub(r"(?<=\d),(?=\d)", ".", text)                          # «3,5» → «3.5»
++    text = re.sub(r"(?<=\d):(?=\d)", " ", text)                          # «15:00» → «15 00»
++    text = re.sub(r"(?<=\d)-[а-я]{1,3}\b", "", text)                       # «26-го», «90-х»
++    text = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", text)
++    text = re.sub(r"[^\w\s.-]", " ", text)
++    words = text.replace("-", " ").split()
++    words = ["0 0" if w == "00" else w for w in words]
++    words = " ".join(words).split()
++    words = ["процент" if w.startswith("процент") else w for w in words]
++    words = ["ок" if w in ("окей", "ok", "okay", "оке") else w for w in words]
++    return numbers_to_digits(words)
+ 
+ 
+ def edits(a: list[str], b: list[str]) -> int:
+-- 
+2.50.1 (Apple Git-155)
+

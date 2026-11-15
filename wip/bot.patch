@@ -1,0 +1,313 @@
+From 67990c17f19ed2744f41caa4490acf96601dbb50 Mon Sep 17 00:00:00 2001
+From: Stepan <nskyu2019@gmail.com>
+Date: Tue, 20 Oct 2026 20:33:19 +0700
+Subject: [PATCH] =?UTF-8?q?WIP=20=D0=B1=D0=BE=D1=82:=20=D0=BF=D0=B5=D1=80?=
+ =?UTF-8?q?=D0=B5=D1=80=D0=B0=D0=B1=D0=BE=D1=82=D0=BA=D0=B0=20capture.js?=
+ =?UTF-8?q?=20(=D0=BD=D0=B5=20=D0=B4=D0=BE=D0=B4=D0=B5=D0=BB=D0=B0=D0=BD?=
+ =?UTF-8?q?=D0=BE,=20=D0=BD=D0=B5=20=D0=BF=D1=80=D0=BE=D0=B2=D0=B5=D1=80?=
+ =?UTF-8?q?=D0=B5=D0=BD=D0=BE=20=D0=BD=D0=B0=20=D0=B6=D0=B8=D0=B2=D0=BE?=
+ =?UTF-8?q?=D0=BC=20Jitsi)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Работа агента остановлена на середине; тесты проходят.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ meetbot/capture.js | 208 ++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 178 insertions(+), 30 deletions(-)
+
+diff --git a/meetbot/capture.js b/meetbot/capture.js
+index 5bd1f9b..fd1baa2 100644
+--- a/meetbot/capture.js
++++ b/meetbot/capture.js
+@@ -5,12 +5,29 @@
+ // стоят на одной шкале. События (вход, выход, имя, чат) — через window.vmEvent.
+ (() => {
+   if (window.__vm) return;
+-  const vm = (window.__vm = { started: false, nodes: new Map(), ctx: null });
++  const vm = (window.__vm = {
++    started: false, leaving: false, kicked: false, lost: '', nodes: new Map(),
++    ctx: null, room: null, own: new Set(), botName: '',
++  });
++
++  // Бот никогда не говорит и не показывает видео: микрофон и камеру ему не даём вовсе,
++  // даже если сервер не разрешает выключить их настройками в ссылке.
++  try {
++    const md = navigator.mediaDevices;
++    if (md) {
++      md.getUserMedia = () => Promise.reject(new DOMException('Бот-протоколист без микрофона', 'NotAllowedError'));
++      md.getDisplayMedia = md.getUserMedia;
++    }
++  } catch (e) {}
+ 
+   const WORKLET = `
+     class VmCapture extends AudioWorkletProcessor {
+-      constructor() { super(); this.buf = new Float32Array(1600); this.n = 0; this.start = -1; }
++      constructor() {
++        super(); this.buf = new Float32Array(1600); this.n = 0; this.start = -1; this.alive = true;
++        this.port.onmessage = (m) => { if (m.data === 'stop') this.alive = false; };
++      }
+       process(inputs) {
++        if (!this.alive) return false;
+         const ch = inputs[0] && inputs[0][0];
+         if (!ch) return true;
+         for (let i = 0; i < ch.length; ) {
+@@ -45,17 +62,25 @@
+   function room() { return window.APP && APP.conference && APP.conference._room; }
+ 
+   function nameOf(id) {
+-    const r = room();
++    const r = vm.room || room();
+     const p = r && r.getParticipantById(id);
+     return (p && p.getDisplayName()) || '';
+   }
+ 
++  // Свои прошлые подключения (после переподключения старый бот ещё виден в комнате
++  // несколько секунд) и скрытые служебные участники (запись, транскрибер) — не люди.
++  function isPerson(id, p) {
++    if (!id || vm.own.has(id)) return false;
++    try { if (p && p.isHidden && p.isHidden()) return false; } catch (e) {}
++    return true;
++  }
++
+   function attach(track) {
+-    if (!track || track.isLocal() || track.getType() !== 'audio') return;
++    if (!vm.started || !track || track.isLocal() || track.getType() !== 'audio') return;
+     const key = track.getId ? track.getId() : (track.getTrack && track.getTrack().id);
+     if (!key || vm.nodes.has(key)) return;
+     const mst = track.getTrack();
+-    if (!mst) return;
++    if (!mst || mst.readyState === 'ended') return;
+     const stream = new MediaStream([mst]);
+     // Chrome отдаёт звук удалённого WebRTC-потока в WebAudio, только если поток
+     // ещё и проигрывается элементом <audio> (звук у элемента выключен).
+@@ -69,37 +94,110 @@
+       // С ssrc-rewriting один и тот же трек со временем может перейти к другому
+       // участнику, поэтому владельца спрашиваем на каждом куске.
+       const pid = track.getParticipantId();
+-      if (!pid) return;
++      if (!pid || vm.own.has(pid)) return;
+       try { window.vmAudio(pid, m.data.frame, toB64(m.data.pcm)); } catch (e) {}
+     };
+     src.connect(node);
+     node.connect(vm.sink);
+-    vm.nodes.set(key, { src, node, el, track });
+-    emit({ type: 'track', action: 'added', id: track.getParticipantId(), name: nameOf(track.getParticipantId()) });
++    const onEnded = () => detach(track);
++    mst.addEventListener('ended', onEnded);
++    vm.nodes.set(key, { src, node, el, track, mst, onEnded });
++    const pid = track.getParticipantId();
++    if (isPerson(pid)) emit({ type: 'track', action: 'added', id: pid, name: nameOf(pid) });
++  }
++
++  function release(key) {
++    const n = vm.nodes.get(key);
++    if (!n) return null;
++    vm.nodes.delete(key);
++    try { n.mst.removeEventListener('ended', n.onEnded); } catch (e) {}
++    try { n.node.port.onmessage = null; n.node.port.postMessage('stop'); n.node.port.close(); } catch (e) {}
++    try { n.src.disconnect(); } catch (e) {}
++    try { n.node.disconnect(); } catch (e) {}
++    try { n.el.pause(); n.el.srcObject = null; n.el.removeAttribute('src'); n.el.load(); } catch (e) {}
++    return n;
+   }
+ 
+   function detach(track) {
+     const key = track && (track.getId ? track.getId() : null);
+-    const n = key && vm.nodes.get(key);
+-    if (!n) return;
+-    try { n.src.disconnect(); n.node.disconnect(); n.el.srcObject = null; } catch (e) {}
+-    vm.nodes.delete(key);
+-    emit({ type: 'track', action: 'removed', id: track.getParticipantId() });
++    const n = key && release(key);
++    if (n) emit({ type: 'track', action: 'removed', id: track.getParticipantId() });
++  }
++
++  // Трек мог закончиться без события TRACK_REMOVED (участник отвалился по сети) —
++  // раз в несколько секунд убираем такие узлы, чтобы они не копились за долгую встречу.
++  function sweep() {
++    for (const [key, n] of vm.nodes) {
++      if (n.mst.readyState === 'ended' || n.track.disposed) release(key);
++    }
+   }
+ 
+   function roster() {
+-    const r = room();
++    const r = vm.room || room();
+     if (!r) return [];
+-    return r.getParticipants().map((p) => ({ id: p.getId(), name: p.getDisplayName() || '' }));
++    return r.getParticipants().filter((p) => isPerson(p.getId(), p))
++      .map((p) => ({ id: p.getId(), name: p.getDisplayName() || '' }));
+   }
+ 
+-  vm.start = async (joinMessage) => {
+-    if (vm.started) return { ok: true, roster: roster() };
++  function lobbyText() {
++    try { return document.body.innerText.slice(0, 600); } catch (e) { return ''; }
++  }
++
++  // Где сейчас бот: экран «перед входом», лобби, пароль, ожидание модератора, в комнате.
++  vm.phase = () => {
++    const out = { joined: false, prejoin: false, lobby: false, knocking: false, lobbyPasswordFailed: false,
++                  passwordRequired: false, authRequired: false, moderatorLogin: false, error: '',
++                  kicked: vm.kicked, ready: !!(window.APP && APP.store) };
++    try {
++      const r = room();
++      out.joined = !!(r && r.isJoined && r.isJoined());
++      if (!out.ready) return out;
++      const s = APP.store.getState();
++      const c = s['features/base/conference'] || {};
++      const l = s['features/lobby'] || {};
++      const pj = s['features/prejoin'] || {};
++      const a = s['features/authentication'] || {};
++      out.prejoin = !!pj.showPrejoin;
++      out.lobby = !!l.lobbyVisible;
++      out.knocking = !!l.knocking;
++      out.lobbyPasswordFailed = !!l.passwordJoinFailed;
++      out.passwordRequired = !!c.passwordRequired;
++      out.authRequired = !!c.authRequired || !!a.waitForOwnerTimeoutID;
++      out.moderatorLogin = !!a.showModeratorLogin;
++      const err = c.error;
++      out.error = err ? String(err.name || err.message || err) : '';
++    } catch (e) {}
++    return out;
++  };
++
++  vm.setName = (name) => {
++    vm.botName = name;
++    try {
++      const s = APP.store.getState()['features/base/settings'] || {};
++      if (s.displayName !== name) APP.store.dispatch({ type: 'SETTINGS_UPDATED', settings: { displayName: name } });
++    } catch (e) {}
++    try { const r = room(); if (r && r.isJoined()) r.setDisplayName(name); } catch (e) {}
++    return true;
++  };
++
++  vm.start = async (opts) => {
++    opts = opts || {};
++    for (const id of opts.ownIds || []) vm.own.add(id);
++    if (vm.started) return { ok: true, roster: roster(), frame: Math.round(vm.ctx.currentTime * 16000), me: vm.me };
+     const r = room();
+-    if (!r) throw new Error('conference not ready');
++    if (!r || !r.isJoined()) throw new Error('conference not ready');
++    vm.room = r;
++    vm.me = r.myUserId();
++    vm.own.add(vm.me);
++    // Имя из ссылки сервер мог проигнорировать — ставим его явно.
++    if (opts.name) vm.setName(opts.name);
++    // На всякий случай: даже если трек всё же появился, он выключен.
++    try { for (const t of r.getLocalTracks()) if (!t.isMuted()) await t.mute(); } catch (e) {}
++
+     vm.ctx = new AudioContext({ sampleRate: 16000 });
+     const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
+     await vm.ctx.audioWorklet.addModule(url);
++    URL.revokeObjectURL(url);
+     vm.sink = vm.ctx.createGain();
+     vm.sink.gain.value = 0;
+     vm.sink.connect(vm.ctx.destination);
+@@ -109,38 +207,88 @@
+     const E = JitsiMeetJS.events.conference;
+     r.on(E.TRACK_ADDED, attach);
+     r.on(E.TRACK_REMOVED, detach);
+-    r.on(E.USER_JOINED, (id, p) => emit({ type: 'joined', id, name: (p && p.getDisplayName()) || '' }));
+-    r.on(E.USER_LEFT, (id) => emit({ type: 'left', id }));
+-    r.on(E.DISPLAY_NAME_CHANGED, (id, name) => emit({ type: 'name', id, name: name || '' }));
++    r.on(E.USER_JOINED, (id, p) => {
++      if (isPerson(id, p)) emit({ type: 'joined', id, name: (p && p.getDisplayName()) || '' });
++    });
++    r.on(E.USER_LEFT, (id) => { if (!vm.own.has(id)) emit({ type: 'left', id }); });
++    r.on(E.DISPLAY_NAME_CHANGED, (id, name) => { if (isPerson(id)) emit({ type: 'name', id, name: name || '' }); });
+     r.on(E.MESSAGE_RECEIVED, (id, text, ts, nick) => {
+-      if (id === r.myUserId()) return;
+-      emit({ type: 'chat', id, name: nick || nameOf(id), text: String(text || '') });
++      if (!id || vm.own.has(id)) return;
++      // ts есть только у сообщений из истории чата, которые сервер присылает при входе.
++      emit({ type: 'chat', id, name: nick || nameOf(id), text: String(text || ''), delayed: !!ts });
+     });
+-    r.on(E.CONFERENCE_LEFT, () => emit({ type: 'ended', reason: 'left' }));
+-    r.on(E.KICKED, () => emit({ type: 'ended', reason: 'kicked' }));
+-    if (E.CONFERENCE_FAILED) r.on(E.CONFERENCE_FAILED, (err) => emit({ type: 'ended', reason: 'failed:' + err }));
++    if (E.PRIVATE_MESSAGE_RECEIVED) r.on(E.PRIVATE_MESSAGE_RECEIVED, (id, text, ts) => {
++      if (!id || vm.own.has(id)) return;
++      emit({ type: 'chat', id, name: nameOf(id), text: String(text || ''), delayed: !!ts, private: true });
++    });
++    r.on(E.CONFERENCE_LEFT, () => {
++      if (!vm.leaving && !vm.kicked) { vm.lost = 'left'; emit({ type: 'lost', reason: 'left' }); }
++    });
++    r.on(E.KICKED, () => { vm.kicked = true; emit({ type: 'ended', reason: 'kicked' }); });
++    if (E.CONFERENCE_FAILED) r.on(E.CONFERENCE_FAILED, (err) => {
++      if (vm.leaving || vm.kicked) return;
++      if (String(err) === 'conference.destroyed') { vm.kicked = true; emit({ type: 'ended', reason: 'destroyed' }); return; }
++      vm.lost = 'failed:' + err;
++      emit({ type: 'lost', reason: vm.lost });
++    });
++    try {
++      const C = JitsiMeetJS.events.connection;
++      for (const ev of [C.CONNECTION_FAILED, C.CONNECTION_DISCONNECTED]) {
++        if (ev && APP.connection) APP.connection.addEventListener(ev, () => {
++          if (vm.leaving || vm.kicked) return;
++          vm.lost = 'connection';
++          emit({ type: 'lost', reason: 'connection' });
++        });
++      }
++    } catch (e) {}
++    vm.sweeper = setInterval(sweep, 5000);
+ 
+     for (const p of r.getParticipants()) for (const t of p.getTracks()) attach(t);
+-    if (joinMessage) { try { r.sendTextMessage(joinMessage); } catch (e) {} }
+-    return { ok: true, roster: roster(), frame: Math.round(vm.ctx.currentTime * 16000) };
++    if (opts.message) { try { r.sendTextMessage(opts.message); } catch (e) {} }
++    return { ok: true, roster: roster(), frame: Math.round(vm.ctx.currentTime * 16000), me: vm.me };
+   };
+ 
+   vm.state = () => {
+     const r = room();
++    let mem = 0;
++    try { mem = performance.memory ? performance.memory.usedJSHeapSize : 0; } catch (e) {}
+     return {
+       joined: !!(r && r.isJoined && r.isJoined()),
++      // Комната, к которой подключён захват, всё ещё та же и в ней мы.
++      bound: !!(vm.room && vm.room === r && r.isJoined()),
+       started: vm.started,
++      kicked: vm.kicked,
++      lost: vm.lost,
+       tracks: vm.nodes.size,
+       ctx: vm.ctx ? vm.ctx.state : null,
+       frame: vm.ctx ? Math.round(vm.ctx.currentTime * 16000) : 0,
++      heap: mem,
++      audioEls: document.querySelectorAll('audio').length,
+       roster: roster(),
+     };
+   };
+ 
++  // Остановить запись, но остаться в комнате (например, чтобы написать в чат итог).
++  vm.pause = () => {
++    for (const key of [...vm.nodes.keys()]) release(key);
++    vm.started = false;
++    if (vm.sweeper) clearInterval(vm.sweeper);
++    try { vm.ctx && vm.ctx.close(); } catch (e) {}
++    return true;
++  };
++
+   vm.leave = async () => {
++    vm.leaving = true;
++    try { vm.pause(); } catch (e) {}
+     try { await APP.conference.hangup(false); } catch (e) {}
+-    try { const r = room(); if (r) await r.leave(); } catch (e) {}
++    try { const r = room(); if (r && r.isJoined()) await r.leave(); } catch (e) {}
+   };
+ 
+-  vm.say = (text) => { try { room().sendTextMessage(text); return true; } catch (e) { return false; } };
++  vm.say = (text, to) => {
++    try {
++      const r = vm.room || room();
++      if (to) r.sendPrivateTextMessage(to, text); else r.sendTextMessage(text);
++      return true;
++    } catch (e) { return false; }
++  };
+ })();
+-- 
+2.50.1 (Apple Git-155)
+
