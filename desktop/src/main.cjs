@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
-const { APP_ORIGIN, uiAsset, trustedSender, conferenceURL, createRoom, networkAllowed, navigationAllowed } = require('./policy.cjs');
+const { APP_ORIGIN, uiAsset, trustedSender, conferenceURL, createRoom, networkAllowed, navigationAllowed, isCallExit } = require('./policy.cjs');
 const { Runtime } = require('./runtime.cjs');
 
 const testMode = !app.isPackaged && process.env.VOICEMIND_DESKTOP_TEST === '1';
@@ -99,6 +99,29 @@ async function openCall(raw) {
   ses.on('will-download', event => event.preventDefault());
   const window = call = secureWindow({ title: 'Звонок — VoiceMind Meet', webPreferences: { session: ses } });
   hardenNavigation(window, next => navigationAllowed(next, origin));
+  window.on('page-title-updated', event => event.preventDefault());
+  let returningHome = false;
+  const returnHome = () => {
+    if (returningHome || window.isDestroyed()) return;
+    returningHome = true;
+    window.hide();
+    // The public server's landing page is outside the desktop call flow.
+    const ready = home && !home.isDestroyed() ? Promise.resolve() : createHome();
+    ready.then(() => { home.show(); home.focus(); })
+      .catch(() => {})
+      .finally(() => { if (!window.isDestroyed()) window.close(); });
+  };
+  for (const eventName of ['will-navigate', 'will-redirect']) {
+    window.webContents.on(eventName, (event, next) => {
+      if (event.isMainFrame !== false && isCallExit(next, origin)) {
+        event.preventDefault();
+        returnHome();
+      }
+    });
+  }
+  window.webContents.on('did-navigate-in-page', (_event, next, isMainFrame) => {
+    if (isMainFrame && isCallExit(next, origin)) returnHome();
+  });
   let leaving = false;
   window.on('close', event => {
     event.preventDefault();
@@ -115,7 +138,11 @@ async function openCall(raw) {
       });
   });
   window.on('closed', () => { if (call === window) call = null; });
-  try { await window.loadURL(url); } catch { window.destroy(); throw new Error('Сервер звонков недоступен или использует неразрешённый адрес'); }
+  try { await window.loadURL(url); } catch {
+    if (returningHome) return { opened: false };
+    if (!window.isDestroyed()) window.destroy();
+    throw new Error('Сервер звонков недоступен или использует неразрешённый адрес');
+  }
   return { opened: true, capture: 'not-integrated', encryption: 'not-verified' };
 }
 

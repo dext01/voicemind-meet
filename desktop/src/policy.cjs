@@ -44,8 +44,11 @@ function networkAllowed(raw, hosts) {
 function navigationAllowed(raw, origin) {
   try { const u = new URL(raw); return u.origin === origin && !u.username && !u.password; } catch { return false; }
 }
+function isCallExit(raw, origin) {
+  try { return navigationAllowed(raw, origin) && new URL(raw).pathname === '/'; } catch { return false; }
+}
 function localOrigin(port) {
   if (!/^\d{1,5}$/.test(String(port)) || Number(port) < 1 || Number(port) > 65535) throw new Error('Некорректный локальный порт');
   return `http://127.0.0.1:${Number(port)}`;
 }
-module.exports = { APP_ORIGIN, uiAsset, trustedSender, hostList, conferenceURL, createRoom, networkAllowed, navigationAllowed, localOrigin };
+module.exports = { APP_ORIGIN, uiAsset, trustedSender, hostList, conferenceURL, createRoom, networkAllowed, navigationAllowed, isCallExit, localOrigin };

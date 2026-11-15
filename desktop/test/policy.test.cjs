@@ -1,8 +1,16 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { uiAsset, trustedSender, conferenceURL, networkAllowed, navigationAllowed, localOrigin, hostList, createRoom } = require('../src/policy.cjs');
+const { uiAsset, trustedSender, conferenceURL, networkAllowed, navigationAllowed, isCallExit, localOrigin, hostList, createRoom } = require('../src/policy.cjs');
 const hosts = ['meet.ffmuc.net', 'meet.company.test:8443'];
+
+test('only the call server landing page ends the desktop call flow', () => {
+  const origin = 'https://meet.ffmuc.net';
+  for (const url of [origin, origin + '/', origin + '/?lang=ru#home']) assert.ok(isCallExit(url, origin));
+  for (const url of [origin + '/Room', origin + '/Room#settings', origin + '/login',
+    'https://other.test/', 'https://meet.ffmuc.net.attacker.test/', 'http://meet.ffmuc.net/',
+    'https://user@meet.ffmuc.net/', 'file:///', 'invalid']) assert.ok(!isCallExit(url, origin), url);
+});
 
 test('room input cannot become credentials, script, file, untrusted host or configuration', () => {
   for (const raw of ['javascript:alert(1)', 'file:///etc/passwd', 'http://meet.ffmuc.net/r', 'https://meet.ffmuc.net.evil.test/r', 'https://user:pass@meet.ffmuc.net/r', 'https://meet.ffmuc.net/', 'https://evil.test@meet.ffmuc.net/r', 'https://meet.ffmuc.net\\@evil.test/r']) {
