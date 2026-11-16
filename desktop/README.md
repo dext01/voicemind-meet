@@ -1,4 +1,9 @@
-# VoiceMind Meet Desktop 0.2.1
+# VoiceMind Meet Desktop
+
+> Исходники этой ветки — эксперимент 0.3.0. Ниже инструкция для ранее собранной
+> тестовой версии 0.2.1. Новые демонстрация экрана и удалённое управление ещё не
+> прошли полный тест Windows/macOS и не являются готовым релизом. См.
+> [сценарий занятия](../docs/desktop/CLASSROOM.md).
 
 Базовая версия для проверки звонка между Windows и macOS. Создание приглашения,
 вход по ссылке, камера, микрофон и чат работают через Jitsi в отдельном окне.
@@ -45,6 +50,7 @@ Node 24+, pnpm 11.25.0. Зависимости фиксируются в pnpm-lo
 ```sh
 pnpm install --frozen-lockfile
 pnpm start
+pnpm build
 pnpm test
 pnpm test:smoke
 node scripts/test-two-peers.cjs
