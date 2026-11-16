@@ -22,7 +22,7 @@ function localUI(ses, origin) {
 function isSender(event, window, url) {
   return Boolean(window && !window.isDestroyed() && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame && event.senderFrame.url === url);
 }
-async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, embedded = true }) {
+async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, embedded = true, isQuitting = () => false }) {
   const origin = new URL(room).origin;
   const ses = session.fromPartition('vm-call-' + randomUUID());
   localUI(ses, origin);
@@ -141,8 +141,16 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
   handle('jitsi-remotecontrol-start', id => remote.start(id));
   on('jitsi-remotecontrol-stop', revoke);
   on('jitsi-remotecontrol-event', event => remote.event(event));
-  wc.on('render-process-gone', revoke);
+  wc.on('render-process-gone', () => {
+    if (closing) return;
+    closing = true; revoke();
+    if (picker && !picker.isDestroyed()) picker.destroy();
+    // Restore home before destroying the last window, or window-all-closed quits the app.
+    returnHome('Окно встречи завершилось с ошибкой. Войдите по ссылке снова.');
+    if (!window.isDestroyed()) window.destroy();
+  });
   window.on('close', event => {
+    if (isQuitting()) { closing = true; revoke(); if (picker && !picker.isDestroyed()) picker.destroy(); return; }
     event.preventDefault(); if (closing) return;
     closing = true; revoke(); if (picker && !picker.isDestroyed()) picker.close();
     window.hide(); returnHome();
@@ -157,7 +165,16 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
     powerMonitor.removeListener('suspend', revoke); powerMonitor.removeListener('lock-screen', revoke);
     handlers.forEach(remove => remove());
   });
-  try { await window.loadURL(initialURL); } catch (error) { if (!window.isDestroyed()) window.destroy(); throw error; }
+  let loadTimeout;
+  try {
+    await Promise.race([
+      window.loadURL(initialURL),
+      new Promise((_, reject) => { loadTimeout = setTimeout(() => reject(new Error('load timeout')), 30000); })
+    ]);
+  } catch {
+    if (!window.isDestroyed()) window.destroy();
+    throw new Error('Не удалось открыть встречу. Проверьте интернет и доступность сервера, затем повторите вход.');
+  } finally { clearTimeout(loadTimeout); }
   return window;
 }
 module.exports = { createMeeting, isSender };

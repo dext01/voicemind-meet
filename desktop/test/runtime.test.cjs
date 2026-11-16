@@ -70,3 +70,33 @@ test('desktop refuses notes access when backend uses remote or unknown inference
   assert.equal(result.ready, false); assert.equal(result.notes_available, false);
   await assert.rejects(runtime.notesURL(), /локальную обработку/); assert.equal(ticketCalls, 0);
 });
+
+test('call configuration needs no AI requests and never exposes credentials', async t => {
+  const root = await fixture(t); let requests = 0;
+  const cfg = await listen(t, (_req, res) => { requests++; res.end('{}'); });
+  await fs.appendFile(path.join(root, '.env'), `VM_PORT=${new URL(cfg.origin).port}\nVM_ALLOWED_HOSTS=private.example.test\nVM_RESOURCE_HOSTS=cdn.example.test\n`);
+  const result = await new Runtime(root).callConfiguration();
+  assert.deepEqual(result, { hosts: ['private.example.test'], resources: ['cdn.example.test'] });
+  assert.equal(requests, 0);
+  assert.equal(JSON.stringify(result).includes('private-test'), false);
+});
+
+test('calls use safe defaults if optional AI configuration is absent or invalid', async t => {
+  const root = await fixture(t); const runtime = new Runtime(root);
+  await fs.appendFile(path.join(root, '.env'), 'VM_ALLOWED_HOSTS=previous.example.test\n');
+  assert.deepEqual((await runtime.callConfiguration()).hosts, ['previous.example.test']);
+  await fs.appendFile(path.join(root, '.env'), 'VM_HOST=0.0.0.0\n');
+  assert.deepEqual(await runtime.callConfiguration(), { hosts: ['meet.ffmuc.net', 'meet.jit.si'], resources: ['web-cdn.jitsi.net'] });
+  await fs.unlink(path.join(root, '.env'));
+  assert.deepEqual((await runtime.callConfiguration()).hosts, ['meet.ffmuc.net', 'meet.jit.si']);
+});
+
+test('local request deadline applies even while a backend trickles response bytes', async t => {
+  const cfg = await listen(t, (_req, res) => {
+    res.write('[');
+    const timer = setInterval(() => res.write(' '), 10);
+    const finish = setTimeout(() => { clearInterval(timer); res.end(']'); }, 250);
+    res.once('close', () => { clearInterval(timer); clearTimeout(finish); });
+  });
+  await assert.rejects(request(cfg, '/api/health', 'GET', 50), /не отвечает/);
+});

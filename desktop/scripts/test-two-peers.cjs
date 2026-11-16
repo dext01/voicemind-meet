@@ -51,7 +51,9 @@ const { _electron } = require('playwright-core');
       if (!room) {
         if (localServer) {
           await home.waitForFunction(host => Array.from(document.querySelector('#server').options).some(option => option.value === host), new URL(localServer).host);
+          await home.locator('#open-settings').click();
           await home.locator('#server').selectOption(new URL(localServer).host);
+          await home.locator('#close-settings').click();
         }
         await home.locator('#create-room').click();
         await home.waitForFunction(() => document.querySelector('#room').value.includes('/VoiceMind-'));
@@ -67,6 +69,8 @@ const { _electron } = require('playwright-core');
       shell.on('pageerror', error => console.error('page error', error.message));
       const call = await shell.waitForURL(/https:|call\.html/).then(async () => shell.url().startsWith('https:') ? shell : (await shell.locator('iframe').waitFor({ timeout: 45000 }), await shell.locator('iframe').elementHandle().then(e => e.contentFrame())));
       calls.push(call);
+      await home.locator('.history-item').first().waitFor({ timeout: 30000 });
+      assert.equal(await home.locator('.history-item').count(), 1);
       console.log('Preparing', name);
       await call.getByRole('textbox').first().fill(`VoiceMind test ${name}`);
       await call.getByRole('button', { name: /^(Join meeting|Присоединиться к встрече)$/ }).click();
@@ -151,6 +155,14 @@ const { _electron } = require('playwright-core');
       return windows.length === 1 && windows[0].isVisible() && windows[0].webContents.getURL().startsWith('voicemind-app:');
     }));
     report.hangupReturnsHome = true;
+    await secondHome.locator('#history-search').fill('неизвестная комната');
+    assert.equal(await secondHome.locator('.history-item').count(), 0);
+    await secondHome.locator('#history-search').fill('');
+    await secondHome.locator('.history-item').first().click();
+    assert.equal(await secondHome.locator('#room').inputValue(), room);
+    await secondHome.locator('#clear-history').click();
+    assert.equal(await secondHome.locator('.history-item').count(), 0);
+    report.historySearchAndClear = true;
     await fs.writeFile(path.join(artifacts, 'two-peers.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 2));
   } catch (error) {

@@ -19,11 +19,12 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'voicemind-app', privileges: { s
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; connect-src 'none'";
 let home, notes, call, runtime;
 let callOpening = false, customHosts = [];
+let quitting = false, callFailure = '';
 const profilePath = () => path.join(app.getPath('userData'), 'runtime.json');
 
 function secureWindow(options) {
   return new BrowserWindow({ width: 1240, height: 840, minWidth: 720, minHeight: 540,
-    backgroundColor: '#f6f4ee', title: 'VoiceMind Meet', show: false, ...options,
+    backgroundColor: '#ffffff', title: 'VoiceMind Meet', show: false, ...options,
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true,
       allowRunningInsecureContent: false, ...options.webPreferences } });
 }
@@ -75,24 +76,48 @@ async function openNotes() {
   try { await window.loadURL(url); } catch { window.destroy(); throw new Error('Не удалось открыть локальные протоколы'); }
   return { opened: true };
 }
+function callState() {
+  return { phase: callOpening ? 'opening' : call && !call.isDestroyed() ? 'open' : 'idle', error: callFailure };
+}
+function publishCallState() {
+  if (home && !home.isDestroyed()) home.webContents.send('vm:call-state-changed', callState());
+}
+function focusCall() {
+  if (!call || call.isDestroyed()) throw new Error('Окно встречи уже закрыто. Войдите по ссылке снова.');
+  if (call.isMinimized()) call.restore();
+  call.show(); call.focus();
+  return { focused: true };
+}
+async function callConfiguration() {
+  const config = await runtime.callConfiguration();
+  return { ...config, hosts: [...new Set([...customHosts, ...config.hosts])] };
+}
 async function openCall(raw) {
-  if (callOpening || (call && !call.isDestroyed())) throw new Error('Сначала завершите открытый звонок');
-  callOpening = true;
+  if (callOpening || (call && !call.isDestroyed())) throw new Error('Сначала завершите открытый звонок или нажмите «Вернуться к встрече».');
+  callOpening = true; callFailure = ''; publishCallState();
   try {
-    const status = await desktopStatus();
-    const url = conferenceURL(raw, status.hosts);
+    const config = await callConfiguration();
+    if (quitting) throw new Error('Открытие встречи отменено при выходе из приложения.');
+    const url = conferenceURL(raw, config.hosts);
     const host = new URL(url).host;
-    const resources = customHosts.includes(host) ? [] : (runtime.config?.resources || ['web-cdn.jitsi.net']);
+    const resources = customHosts.includes(host) ? [] : config.resources;
     const window = await createMeeting({ room: url, hosts: [host, ...resources], secureWindow, testMode, embedded: host !== 'meet.ffmuc.net',
-      returnHome: () => {
+      isQuitting: () => quitting,
+      returnHome: (message = '') => {
+        if (quitting) return;
+        callFailure = message;
         if (home && !home.isDestroyed()) { home.show(); home.focus(); }
         else createHome().catch(() => {});
+        publishCallState();
       }
     });
+    if (window.isDestroyed()) throw new Error('Окно встречи было закрыто. Можно войти снова.');
     call = window;
-    window.on('closed', () => { if (call === window) call = null; });
+    window.on('closed', () => { if (call === window) call = null; publishCallState(); });
     return { opened: true, encryption: 'not-verified' };
-  } finally { callOpening = false; }
+  } catch (error) {
+    callFailure = error.message; throw error;
+  } finally { callOpening = false; publishCallState(); }
 }
 async function desktopStatus() {
   const status = await runtime.status();
@@ -100,18 +125,18 @@ async function desktopStatus() {
 }
 async function addServer(raw) {
   const host = privateServer(raw);
-  if (customHosts.includes(host)) return desktopStatus();
+  if (customHosts.includes(host)) return { ...(await desktopStatus()), serverAdded: true };
   if (customHosts.length >= 16) throw new Error('Сохранено слишком много серверов');
   const { response } = await dialog.showMessageBox(home, { type: 'question',
     message: 'Добавить собственный сервер?', detail: `https://${host}\nС этого адреса загружается клиент встречи. Добавляйте только сервер, которому доверяете. HTTPS-сертификат должен быть доверенным для ОС.`,
     buttons: ['Отмена', 'Добавить'], defaultId: 0, cancelId: 0 });
-  if (response !== 1) return desktopStatus();
+  if (response !== 1) return { ...(await desktopStatus()), serverAdded: false };
   const updated = [...customHosts, host];
   await fs.mkdir(app.getPath('userData'), { recursive: true, mode: 0o700 });
   const file = path.join(app.getPath('userData'), 'servers.json');
   await fs.writeFile(file + '.tmp', JSON.stringify(updated), { mode: 0o600 });
   await fs.rename(file + '.tmp', file); customHosts = updated;
-  return desktopStatus();
+  return { ...(await desktopStatus()), serverAdded: true };
 }
 
 function handle(name, fn) {
@@ -129,7 +154,11 @@ async function createHome() {
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { if (home) { home.show(); home.focus(); } });
+  app.on('before-quit', () => { quitting = true; });
+  app.on('second-instance', () => {
+    if (call && !call.isDestroyed()) focusCall();
+    else if (home && !home.isDestroyed()) { if (home.isMinimized()) home.restore(); home.show(); home.focus(); }
+  });
   app.whenReady().then(async () => {
     protocol.handle('voicemind-app', async request => {
       try {
@@ -156,9 +185,12 @@ else {
     handle('vm:choose-runtime', chooseRuntime);
     handle('vm:notes', openNotes);
     handle('vm:call', openCall);
-    handle('vm:create-room', async host => createRoom(host, (await desktopStatus()).hosts));
+    handle('vm:call-state', callState);
+    handle('vm:connection-settings', callConfiguration);
+    handle('vm:focus-call', focusCall);
+    handle('vm:create-room', async host => createRoom(host, (await callConfiguration()).hosts));
     handle('vm:copy-invitation', async raw => {
-      const room = conferenceURL(raw, (await desktopStatus()).hosts);
+      const room = conferenceURL(raw, (await callConfiguration()).hosts);
       clipboard.writeText(room);
       return { copied: true };
     });

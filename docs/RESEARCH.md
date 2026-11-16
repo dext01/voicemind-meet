@@ -83,3 +83,25 @@ llama-server на 127.0.0.1:8179. Температура 0.1. Данные мо�
 остаются открытыми. Качество на реальных встречах из этих трёх прогонов не оценивается.
 Воспроизведение — `python tools/check_notes_grounding.py`, адрес и контекст из VM_LLM_URL
 и VM_LLM_CTX. Скрипт выводит исходный ответ для ручной проверки.
+
+## Продуктовый интерфейс, 16 ноября 2026
+
+Для пересмотра desktop прочитаны Apple HIG Design principles и Sidebars, а также
+статья Jakob Nielsen Progressive Disclosure. Применение, сравнение трёх вариантов
+компоновки, ссылки и ограничения описаны в [Desktop PRODUCT](desktop/PRODUCT.md).
+Выбрана история разговоров с деталями справа и отдельными настройками. Новых
+моделей или внешних сервисов не добавлено. Результат проверен UI-сценариями;
+исследование с реальными пользователями и две физические платформы ещё нужны.
+
+## Надёжность desktop, 16 ноября 2026
+
+Проверены [Electron Performance](https://www.electronjs.org/docs/latest/tutorial/performance),
+[webContents](https://www.electronjs.org/docs/latest/api/web-contents),
+[Code Signing](https://www.electronjs.org/docs/latest/tutorial/code-signing) и
+[pnpm/action-setup](https://github.com/pnpm/action-setup).
+Выявленные зависимости и сбои проверены по текущему коду Electron 45.2.1.
+Исправлены ожидание ИИ перед звонком, восстановление после crash renderer,
+завершение приложения с открытой встречей и срок загрузки API. Протокол
+испытаний — [desktop audit](desktop/AUDIT-2026-11-16.md).
+Автоматическое подсоединение после crash не добавлено: повторный вход остаётся
+явным действием пользователя. Подпись и нотарификация не выполнялись.

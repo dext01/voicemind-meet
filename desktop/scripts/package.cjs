@@ -18,7 +18,7 @@ const { execFileSync } = require('node:child_process');
     tmpdir: path.join(os.tmpdir(), `voicemind-packager-${platform}-${arch}`),
     electronVersion: devDependencies.electron,
     asar: { unpack: '**/*.node' }, overwrite: true, prune: true,
-    ignore: [/^\/test(?:\/|$)/, /^\/scripts(?:\/|$)/, /^\/artifacts(?:\/|$)/, /^\/dist(?:\/|$)/, /^\/\.cache(?:\/|$)/,
+    ignore: [/^\/p2p(?:\/|$)/, /^\/test(?:\/|$)/, /^\/scripts(?:\/|$)/, /^\/artifacts(?:\/|$)/, /^\/dist(?:\/|$)/, /^\/\.cache(?:\/|$)/,
       /\/node_modules\/.*\/(test|tests|\.github|examples)(\/|$)/,
       /^\/pnpm-lock\.yaml$/, /^\/pnpm-workspace\.yaml$/],
     extendInfo: { NSMicrophoneUsageDescription: 'Микрофон используется только в звонке, к которому вы подключаетесь.',

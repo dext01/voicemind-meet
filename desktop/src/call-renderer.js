@@ -14,7 +14,16 @@ $('#mirror').onchange = async event => {
   const url = new URL(room);
   const script = document.createElement('script');
   script.src = `${url.origin}/external_api.js`;
-  await new Promise((resolve, reject) => { script.onload = resolve; script.onerror = () => reject(new Error('Сервер не загрузил интерфейс встречи')); document.head.append(script); });
+  await new Promise((resolve, reject) => {
+    const finish = error => {
+      clearTimeout(deadline); script.onload = null; script.onerror = null;
+      if (error) { script.remove(); reject(error); } else resolve();
+    };
+    const deadline = setTimeout(() => finish(new Error('Сервер не загрузил интерфейс встречи за 15 секунд. Выйдите и повторите вход.')), 15000);
+    script.onload = () => finish();
+    script.onerror = () => finish(new Error('Сервер не загрузил интерфейс встречи. Проверьте подключение и повторите вход.'));
+    document.head.append(script);
+  });
   api = new window.JitsiMeetExternalAPI(url.host, {
     roomName: decodeURIComponent(url.pathname.slice(1)), jwt: url.searchParams.get('jwt') || undefined,
     parentNode: $('#conference'), width: '100%', height: '100%', lang: 'ru',

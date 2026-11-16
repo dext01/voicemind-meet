@@ -8,54 +8,80 @@
   <link rel="icon" href="/icon.svg">
 </head>
 <body>
-  <main>
-    <header>
-      <a class="brand" href="/index.html"><img src="/icon.svg" alt="">VoiceMind <b>Meet</b></a>
-      <span class="version">Тестовая версия 0.3.0</span>
-    </header>
-    <section class="intro">
-      <h1>Встретимся здесь.</h1>
-      <p>Создайте приглашение и отправьте другу.<br>Или войдите по ссылке, которую вам прислали.</p>
-    </section>
-    <section class="call-card" aria-labelledby="call-title">
-      <h2 id="call-title">Ваша встреча</h2>
-      <div class="create-row">
-        <div class="server-field">
-          <label for="server">Сервер связи</label>
-          <select id="server"><option value="meet.ffmuc.net">meet.ffmuc.net</option></select>
-        </div>
-        <button id="create-room" type="button">Создать приглашение</button>
+  <div class="app-layout">
+    <aside class="sidebar" aria-label="Недавние разговоры">
+      <div class="sidebar-brand"><img src="/icon.svg" alt=""><strong>VoiceMind <span>Meet</span></strong></div>
+      <button id="create-room" class="new-conversation" type="button"><span aria-hidden="true">+</span> Новый разговор</button>
+      <label class="sr-only" for="history-search">Поиск по разговорам</label>
+      <input id="history-search" type="search" placeholder="Поиск по разговорам" autocomplete="off">
+      <div class="sidebar-heading"><h2>Недавние</h2><button id="clear-history" class="text-button" type="button" hidden>Очистить</button></div>
+      <div id="history-list" class="history-list"></div>
+      <p id="history-empty" class="history-empty">Пока нет разговоров.<br>Они появятся здесь после открытия встречи.</p>
+      <div class="sidebar-bottom"><p>Названия и ссылки хранятся<br>только на этом устройстве</p><span class="version">Тестовая версия 0.3.2</span></div>
+    </aside>
+    <main>
+      <header class="toolbar"><span>Разговоры</span><button id="open-settings" type="button" aria-haspopup="dialog">Настройки</button></header>
+      <div class="conversation">
+        <div id="active-call" class="notice" hidden><span id="active-call-message" role="status">Окно встречи открыто</span><button id="return-to-call" type="button">Вернуться к встрече</button></div>
+        <p id="call-recovery" class="error" role="alert" hidden></p>
+        <section class="intro">
+          <div class="conversation-symbol" aria-hidden="true"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="5" width="12" height="14" rx="3"/><path d="m15 10 6-4v12l-6-4" stroke-linejoin="round"/></svg></div>
+          <h1 id="conversation-title">Начните разговор</h1>
+          <p id="conversation-description">Создайте новую встречу слева<br>или вставьте приглашение, которое вам прислали.</p>
+        </section>
+        <section class="call-card" aria-label="Подключение к разговору">
+          <form id="call-form">
+            <label for="room">Ссылка на встречу</label>
+            <input id="room" type="url" placeholder="Вставьте https://…" required maxlength="1500" autocomplete="off" spellcheck="false" aria-describedby="call-help">
+            <div class="actions">
+              <button id="join-call" class="primary" type="submit">Войти во встречу</button>
+              <button id="copy-invitation" type="button" disabled>Скопировать ссылку</button>
+            </div>
+          </form>
+          <p id="call-message" role="status" aria-live="polite"></p>
+          <p id="call-error" class="error" role="alert" hidden></p>
+          <p id="call-help" class="call-help">Перед входом можно выбрать камеру и микрофон.<br>Отправьте эту же ссылку собеседнику.</p>
+          <details id="conversation-details" hidden>
+            <summary>Название и история</summary>
+            <label for="meeting-name">Название только для вас</label>
+            <input id="meeting-name" type="text" maxlength="80" placeholder="Например, занятия с Сашей" autocomplete="off">
+            <p class="field-note">Сохраняется при выходе из поля. Собеседник его не видит.</p>
+            <button id="forget-meeting" class="text-button" type="button" hidden>Убрать из недавних</button>
+          </details>
+        </section>
+        <p class="connection-note" id="connection-note">Связь через meet.ffmuc.net · Jitsi</p>
+        <p class="privacy-summary">Ссылку передавайте только участникам.<br>Запись и ИИ-протокол в этом звонке не включены.</p>
+        <div id="history-notice" class="notice" hidden><span id="history-message" role="status"></span><button id="undo-history" type="button">Вернуть</button><button id="dismiss-history" class="text-button" type="button" aria-label="Закрыть уведомление">Закрыть</button></div>
       </div>
-      <details><summary>Свой сервер</summary><p>Для уже настроенного Jitsi-сервера. Компьютер организатора должен быть доступен участникам по сети.</p><label for="private-server">HTTPS-адрес</label><input id="private-server" type="url" placeholder="https://meet.example.org"><button id="add-server" type="button">Добавить сервер</button></details>
-      <form id="call-form">
-        <label for="room">Приглашение</label>
-        <input id="room" type="url" placeholder="https://meet.ffmuc.net/…" required maxlength="1500" autocomplete="off" spellcheck="false">
-        <div class="actions">
-          <button class="primary" type="submit">Войти во встречу</button>
-          <button id="copy-invitation" type="button">Скопировать ссылку</button>
-        </div>
-      </form>
-      <p id="call-message" role="status" aria-live="polite"></p>
-      <p id="call-error" class="error" role="alert" hidden></p>
-      <p class="call-help">В окне встречи выберите имя, камеру и микрофон. Друг открывает эту же ссылку в своём VoiceMind Meet.</p>
+    </main>
+  </div>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="dialog-heading"><h2 id="settings-title">Настройки</h2><button id="close-settings" type="button" autofocus>Готово</button></div>
+    <section class="settings-section">
+      <h3>Связь</h3>
+      <label for="server">Сервер для новых встреч</label>
+      <div class="select-wrap"><select id="server"><option value="meet.ffmuc.net">meet.ffmuc.net</option></select></div>
+      <p>По умолчанию используем публичный Jitsi-сервер. Его доступность зависит от оператора. Уже созданные ссылки сохраняют свой сервер.</p>
+      <details class="private-server"><summary>Добавить свой сервер</summary><p>Нужен работающий Jitsi-сервер с доверенным HTTPS-сертификатом и доступом из сети участников.</p><label for="private-server">HTTPS-адрес</label><input id="private-server" type="url" placeholder="https://meet.example.org"><button id="add-server" type="button">Добавить сервер</button></details>
+      <p id="settings-message" role="status"></p><p id="settings-error" class="error" role="alert" hidden></p>
     </section>
-    <section class="privacy-note" aria-label="Защита встречи">
-      <h2>Защита и приватность</h2>
-      <p>Связь проходит через выбранный Jitsi-сервер. Статус сквозного шифрования эта версия автоматически не проверяет. Доступные настройки защиты находятся в меню встречи.</p>
-      <p>Встроенный звонок пока работает без записи и ИИ-протокола. Приглашение передавайте только участникам встречи.</p>
+    <section class="settings-section privacy-note">
+      <h3>Приватность</h3>
+      <p>Статус сквозного шифрования эта версия автоматически не проверяет. Доступные настройки защиты находятся в меню встречи.</p>
+      <p>История на этом устройстве содержит ссылки и ваши названия, но не запись разговора. Можно удалить одну встречу или очистить всю историю.</p>
+      <p>Дополнительное шумоподавление VoiceMind не включено. Jitsi и система могут применять свою обработку звука.</p>
     </section>
     <details class="workspace-card" id="workspace">
-      <summary>Подключить установленное локальное ядро ИИ</summary>
-      <div class="section-label"><h2>Локальные протоколы</h2><span id="runtime-badge" class="badge">Проверяю…</span></div>
-      <p>Если ядро VoiceMind уже настроено, здесь можно обработать готовую запись.</p>
+      <summary>Локальные протоколы · дополнительно</summary>
+      <div class="section-label"><h3>Обработка готовой записи</h3><span id="runtime-badge" class="badge">Проверяю…</span></div>
+      <p>Этот раздел подключает отдельно установленное ядро VoiceMind. Для звонков оно не требуется.</p>
       <div class="checks"><span><i id="asr-light" class="light"></i>Распознавание</span><span><i id="llm-light" class="light"></i>Протокол</span></div>
       <p id="runtime-message" role="status"></p>
       <div class="actions"><button id="open-notes" disabled>Открыть протоколы</button><button id="start-runtime" hidden>Запустить ядро</button><button id="refresh">Проверить</button></div>
-      <p id="runtime-path" class="path"></p>
-      <button id="choose-runtime">Выбрать каталог ядра</button>
+      <p id="runtime-path" class="path"></p><button id="choose-runtime">Выбрать каталог ядра</button>
     </details>
-    <footer>Для звонка достаточно этого приложения и интернета. Публичный сервер может быть временно недоступен.</footer>
-  </main>
+  </dialog>
+  <script src="/history.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

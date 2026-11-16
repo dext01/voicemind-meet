@@ -1,6 +1,6 @@
 {
   "name": "voicemind-meet-desktop",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "private": true,
   "description": "VoiceMind Meet desktop foundation: Jitsi calls and local AI workspace",
   "author": "VoiceMind",
@@ -12,6 +12,8 @@
   "scripts": {
     "start": "node scripts/build.cjs && electron .",
     "test": "node --test test/*.test.cjs",
+    "test:ui": "node scripts/test-home-actions.cjs",
+    "test:recovery": "node scripts/test-call-recovery.cjs",
     "test:smoke": "node scripts/smoke.cjs",
     "package": "node scripts/package.cjs",
     "build": "node scripts/build.cjs"
