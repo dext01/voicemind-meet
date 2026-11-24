@@ -92,7 +92,13 @@ const { _electron } = require('playwright-core');
     await fs.mkdir(path.join(root, 'artifacts'), { recursive: true });
     await home.screenshot({ path: path.join(root, 'artifacts/call-resume.png') });
 
-    await application.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id).webContents.forcefullyCrashRenderer(), windowId);
+    // Windows can publish the idle state before native window disposal completes.
+    // Synchronize with the tested window's lifecycle before counting remaining windows.
+    await application.evaluate(({ BrowserWindow }, id) => new Promise(resolve => {
+      const target = BrowserWindow.fromId(id);
+      target.once('closed', () => resolve());
+      target.webContents.forcefullyCrashRenderer();
+    }), windowId);
     await home.waitForFunction(async () => {
       const state = (await window.voiceMind.callState()).value;
       return state.phase === 'idle' && Boolean(state.error);
