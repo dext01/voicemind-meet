@@ -37,7 +37,7 @@ def prepare(root, public_url, address, test_local=False):
         'PUBLIC_URL': public_url.rstrip('/'), 'TZ': 'UTC', 'RESTART_POLICY': 'no',
         'JVB_ADVERTISE_IPS': address, 'JVB_PORT': '10000',
         'JVB_DISABLE_STUN': '1', 'DISABLE_AWS_HARVESTER': '1', 'ENABLE_P2P': '0',
-        'ENABLE_AUTH': '0' if test_local else '1', 'AUTH_TYPE': 'internal', 'ENABLE_GUESTS': '1',
+        'MAX_PARTICIPANTS': '2', 'ENABLE_AUTH': '0' if test_local else '1', 'AUTH_TYPE': 'internal', 'ENABLE_GUESTS': '1',
         'ENABLE_LETSENCRYPT': '0', 'ENABLE_HTTP_REDIRECT': '0', 'ENABLE_XMPP_WEBSOCKET': '1',
         'JICOFO_AUTH_PASSWORD': secrets.token_hex(32), 'JVB_AUTH_PASSWORD': secrets.token_hex(32),
     }

@@ -1,0 +1,7 @@
+{
+  "max_active_lessons": 1,
+  "max_participants": 2,
+  "max_grant_ttl_seconds": 300,
+  "max_notes_chars": 50000,
+  "ui_ack_timeout_seconds": 1
+}

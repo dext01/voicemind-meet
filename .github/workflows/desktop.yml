@@ -36,6 +36,7 @@ jobs:
       - run: pnpm test:recovery
       - run: pnpm test:smoke
       - run: pnpm package
+      - run: node scripts/verify-package.cjs
       - run: node scripts/smoke.cjs --packaged
       - run: node scripts/test-call-recovery.cjs --packaged
       - name: Save test reports

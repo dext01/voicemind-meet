@@ -1,4 +1,3 @@
-import { setupRemoteControlRender } from '@jitsi/electron-sdk/renderer';
 const $ = selector => document.querySelector(selector);
 let api, sharing = false, ready = false;
 const status = text => { $('#status').textContent = text; };
@@ -30,7 +29,6 @@ $('#mirror').onchange = async event => {
     configOverwrite: { testing: { electronUseGetDisplayMedia: true }, disableDeepLinking: true, enableClosePage: false, prejoinConfig: { enabled: true } },
     interfaceConfigOverwrite: { APP_NAME: 'VoiceMind Meet', MOBILE_APP_PROMO: false }
   });
-  setupRemoteControlRender(api);
   api.addListener('videoConferenceJoined', async () => {
     ready = true; $('#share').disabled = false;
     const applied = await window.meeting.mirror(false);

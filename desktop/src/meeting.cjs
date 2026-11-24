@@ -5,6 +5,8 @@ const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
 const { APP_ORIGIN, uiAsset, networkAllowed, navigationAllowed } = require('./policy.cjs');
 const { RemoteInput } = require('./remote-input.cjs');
+const { LessonControl } = require('./lesson-control.cjs');
+const pageAgent = require('node:fs').readFileSync(path.join(__dirname, 'classroom-page.js'), 'utf8');
 const CALL_URL = APP_ORIGIN + '/call.html';
 const PICKER_URL = APP_ORIGIN + '/picker.html';
 function localUI(ses, origin) {
@@ -22,7 +24,7 @@ function localUI(ses, origin) {
 function isSender(event, window, url) {
   return Boolean(window && !window.isDestroyed() && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame && event.senderFrame.url === url);
 }
-async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, embedded = true, isQuitting = () => false }) {
+async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, embedded = true, isQuitting = () => false, onJoined = () => {}, onParticipants = () => {}, isOrganizer }) {
   const origin = new URL(room).origin;
   const ses = session.fromPartition('vm-call-' + randomUUID());
   localUI(ses, origin);
@@ -51,7 +53,7 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
   window.on('page-title-updated', event => event.preventDefault());
   ses.on('will-download', event => event.preventDefault());
   let mediaAllowed = false, mediaPending = false, picker, selected, closing = false;
-  let robot;
+  let robot, accessWindow, accessURL, currentFrame, peerName = '', joined = false;
   // Loading the native module does not grant Accessibility or generate input.
   try { robot = require('@jitsi/robotjs'); } catch { robot = null; }
   const remote = new RemoteInput({
@@ -66,16 +68,79 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
       }
       if (!shortcutRegistered) return false;
       const { response } = await dialog.showMessageBox(window, { type: 'warning', title: 'Управление компьютером',
-        message: 'Разрешить участнику управлять мышью и клавиатурой?',
-        detail: `Доступ охватывает весь выбранный экран и приложения на нём, включая OneNote и другие документы. Сервер ${origin} участвует в доставке команд. Разрешайте только доверенному участнику. Отзыв — Ctrl/Cmd + Shift + Esc или кнопка «Отозвать управление».`,
-        buttons: ['Не разрешать', 'Разрешить до отзыва'], defaultId: 0, cancelId: 0 });
+        message: 'Разрешить управление на 5 минут?',
+        detail: `Участник «${peerName || 'Ученик'}» получит доступ к мыши и клавиатуре компьютера, включая OneNote и другие приложения. Сервер ${origin} участвует в доставке команд. Разрешайте только доверенному участнику. Отзыв — ${shortcut} или кнопка «Отозвать управление».`,
+        buttons: ['Не разрешать', 'Разрешить на 5 минут'], defaultId: 0, cancelId: 0 });
       return response === 1 && !closing;
     }
   });
-  const revoke = () => remote.stop();
-  const shortcut = 'CommandOrControl+Shift+Escape';
-  const shortcutRegistered = globalShortcut.register(shortcut, revoke);
-  const timer = setInterval(() => remote.tick(), 1000);
+  const control = new LessonControl({
+    remote, source: () => selected,
+    send: (peer, msg) => {
+      if (!closing && currentFrame && !currentFrame.detached && peer) currentFrame.executeJavaScript(
+        'window.vmLesson?.send(' + JSON.stringify(peer) + ',' + JSON.stringify(msg) + ')'
+      ).catch(() => {});
+    },
+    notify: expiresAt => {
+      if (!expiresAt) { if (accessWindow && !accessWindow.isDestroyed()) accessWindow.destroy(); return; }
+      accessURL = APP_ORIGIN + '/access.html#' + expiresAt;
+      const bar = accessWindow = new BrowserWindow({ width: 440, height: 64, resizable: false,
+        frame: false, alwaysOnTop: true, show: false, skipTaskbar: true,
+        webPreferences: { session: ses, sandbox: true, contextIsolation: true, preload: path.join(__dirname,'access-preload.cjs') } });
+      bar.webContents.setWindowOpenHandler(() => ({action:'deny'}));
+      bar.webContents.on('will-navigate', e => e.preventDefault());
+      bar.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      bar.once('closed', () => { if (accessWindow === bar) { accessWindow = null; if (control.grant) control.revoke(); } });
+      bar.loadURL(accessURL).then(() => { if (!bar.isDestroyed()) bar.showInactive(); }).catch(() => control.revoke());
+    }
+  });
+  const revoke = () => control.revoke();
+  let shortcut = 'CommandOrControl+Shift+Escape';
+  let shortcutRegistered = globalShortcut.register(shortcut, revoke);
+  if (!shortcutRegistered) { shortcut = 'CommandOrControl+Alt+Shift+F12'; shortcutRegistered = globalShortcut.register(shortcut, revoke); }
+  const stopAccess = event => { if (isSender(event, accessWindow, accessURL)) revoke(); };
+  ipcMain.on('vm:access-stop', stopAccess);
+  const localId = randomUUID(), maxParticipants = require('../config/mvp.json').max_participants;
+  let reading = false, nextReadAt = 0, lastRoster = '', remoteId, previousPeer;
+  const poll = 'window.vmLesson ? window.vmLesson.poll(' + JSON.stringify(control.sessionId) + ") : (window.APP?.conference?._room?.isJoined() ? 'attach' : null)";
+  const timer = setInterval(async () => {
+    control.tick();
+    if (reading || closing || wc.isDestroyed() || performance.now() < nextReadAt) return;
+    reading = true;
+    try {
+      const frame = embedded ? wc.mainFrame.frames.find(f => navigationAllowed(f.url, origin)) : wc.mainFrame;
+      if (!frame || !navigationAllowed(frame.url, origin)) {
+        control.update(null, false); nextReadAt = performance.now() + 400; return;
+      }
+      currentFrame = frame;
+      let state = await frame.executeJavaScript(poll);
+      if (!state || state === 'attach') {
+        control.update(null, false);
+        if (state === 'attach') await frame.executeJavaScript(pageAgent);
+        else nextReadAt = performance.now() + 400;
+        return;
+      }
+      if (closing || wc.isDestroyed()) return;
+      if (state.count === 0) nextReadAt = performance.now() + 400;
+      if (state.joined && !joined) { joined = true; onJoined(); }
+      if (state.count >= maxParticipants) {
+        revoke(); returnHome('В комнате больше двух участников. Урок завершён.'); window.close(); return;
+      }
+      if (control.sharing && !state.sharing) selected = null;
+      peerName = typeof state.name === 'string' ? state.name.slice(0, 80) : '';
+      if (state.joined) {
+        if (state.peer !== previousPeer) { previousPeer = state.peer; remoteId = randomUUID(); }
+        const people = [{ id: localId, role: isOrganizer ? 'tutor' : 'student', name: String(state.selfName || 'Вы').slice(0,80) }];
+        if (state.peer) people.push({ id: remoteId, role: isOrganizer ? 'student' : 'tutor', name: peerName || 'Собеседник' });
+        const roster = JSON.stringify(people);
+        if (roster !== lastRoster) { lastRoster = roster; onParticipants(people); }
+      }
+      control.update(state.joined && !state.failed ? state.peer : null, state.sharing === true);
+      if (Array.isArray(state.events) && state.events.length <= 128) {
+        for (const packet of state.events) control.receive(packet?.sender, packet?.msg).catch(revoke);
+      }
+    } catch { control.update(null, false); } finally { reading = false; }
+  }, 80);
   powerMonitor.on('suspend', revoke); powerMonitor.on('lock-screen', revoke);
   ses.setPermissionCheckHandler((contents, permission, requestingOrigin) => contents === wc && requestingOrigin === origin &&
     ((permission === 'media' && mediaAllowed) || permission === 'display-capture'));
@@ -137,10 +202,8 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
   });
   on('vm:meeting-close', () => window.close());
   on('vm:meeting-revoke', revoke);
-  on('vm:meeting-sharing', sharing => { if (typeof sharing === 'boolean') { remote.heartbeat(sharing); if (!sharing) selected = null; } });
-  handle('jitsi-remotecontrol-start', id => remote.start(id));
-  on('jitsi-remotecontrol-stop', revoke);
-  on('jitsi-remotecontrol-event', event => remote.event(event));
+  on('vm:meeting-sharing', sharing => { if (typeof sharing === 'boolean') { if (!sharing) { selected = null; revoke(); } } });
+
   wc.on('render-process-gone', () => {
     if (closing) return;
     closing = true; revoke();
@@ -161,7 +224,7 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
     });
   });
   window.once('closed', () => {
-    revoke(); clearInterval(timer); if (shortcutRegistered) globalShortcut.unregister(shortcut);
+    revoke(); clearInterval(timer); ipcMain.removeListener('vm:access-stop', stopAccess); if (shortcutRegistered) globalShortcut.unregister(shortcut);
     powerMonitor.removeListener('suspend', revoke); powerMonitor.removeListener('lock-screen', revoke);
     handlers.forEach(remove => remove());
   });

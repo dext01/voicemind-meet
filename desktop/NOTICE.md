@@ -1,4 +1,4 @@
-# VoiceMind Meet Desktop — тестовая сборка 0.3.0
+# VoiceMind Meet Desktop
 
 Эта оболочка является частью проекта VoiceMind. Она использует Electron/Chromium и
 открывает Jitsi выбранной установки. Включены @jitsi/electron-sdk 10.0.8 (Apache-2.0)

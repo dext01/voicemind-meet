@@ -51,7 +51,7 @@ const { _electron } = require('playwright-core');
     await page.waitForFunction(() => document.querySelector('#runtime-badge')?.textContent === 'Готово', undefined, { timeout: 20000 });
     assert.equal(await page.evaluate(() => typeof require), 'undefined');
     assert.equal(await page.evaluate(() => typeof process), 'undefined');
-    assert.deepEqual(await page.evaluate(() => Object.keys(window.voiceMind).sort()), ['addServer', 'callState', 'chooseRuntime', 'connectionSettings', 'copyInvitation', 'createRoom', 'focusCall', 'onCallState', 'openCall', 'openNotes', 'start', 'status']);
+    assert.deepEqual(await page.evaluate(() => Object.keys(window.voiceMind).sort()), ['addServer', 'callState', 'chooseRuntime', 'connectionSettings', 'copyInvitation', 'createRoom', 'deleteLesson', 'exportLesson', 'focusCall', 'lesson', 'lessons', 'onCallState', 'onLessonEnded', 'openCall', 'openNotes', 'permissions', 'saveLesson', 'start', 'status']);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.screenshot({ path: path.join(artifacts, live ? 'desktop-live.png' : 'desktop-fixture.png') });
     await page.locator('#create-room').click();

@@ -18,11 +18,26 @@ const { execFileSync } = require('node:child_process');
     tmpdir: path.join(os.tmpdir(), `voicemind-packager-${platform}-${arch}`),
     electronVersion: devDependencies.electron,
     asar: { unpack: '**/*.node' }, overwrite: true, prune: true,
+    // Renaming Electron invalidates its original bundle seal. Preview builds need
+    // a fresh ad-hoc signature; this is not Developer ID signing or notarization.
+    ...(platform === 'darwin' ? { osxSign: {
+      identity: '-', identityValidation: false, preAutoEntitlements: false,
+      preEmbedProvisioningProfile: false,
+      optionsForFile: () => ({ hardenedRuntime: true, entitlements: [
+        'com.apple.security.cs.allow-jit',
+        'com.apple.security.cs.disable-library-validation',
+        'com.apple.security.device.audio-input',
+        'com.apple.security.device.camera'
+      ] })
+    } } : {}),
     ignore: [/^\/p2p(?:\/|$)/, /^\/test(?:\/|$)/, /^\/scripts(?:\/|$)/, /^\/artifacts(?:\/|$)/, /^\/dist(?:\/|$)/, /^\/\.cache(?:\/|$)/,
       /\/node_modules\/.*\/(test|tests|\.github|examples)(\/|$)/,
       /^\/pnpm-lock\.yaml$/, /^\/pnpm-workspace\.yaml$/],
     extendInfo: { NSMicrophoneUsageDescription: 'Микрофон используется только в звонке, к которому вы подключаетесь.',
       NSCameraUsageDescription: 'Камера используется только после вашего разрешения во время видеовстречи.' }
   });
-  for (const output of outputs) console.log(output);
+  for (const output of outputs) {
+    if (platform === 'darwin') execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', path.join(output, 'VoiceMind Meet.app')], { stdio: 'inherit' });
+    console.log(output);
+  }
 })().catch(error => { console.error(error.message); process.exitCode = 1; });

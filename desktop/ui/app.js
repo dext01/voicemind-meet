@@ -30,6 +30,7 @@ function render(status) {
   $('#runtime-path').textContent = status.root || 'Каталог ядра пока не выбран';
   $('#open-notes').disabled = !status.notes_available;
   $('#start-runtime').hidden = status.connected || !status.root;
+  $('.private-server').hidden = status.managed === true;
   renderServers(status);
 }
 function renderServers(status) {
@@ -95,7 +96,7 @@ $('#create-room').onclick = event => invitation(event.currentTarget, async () =>
   const room = await invoke(() => bridge.createRoom($('#server').value));
   selectConversation(room, '', 'Приглашение готово');
   $('#room').focus();
-  $('#call-message').textContent = 'Приглашение готово. Скопируйте ссылку другу и войдите во встречу.';
+  $('#copy-invitation').focus();
 });
 $('#copy-invitation').onclick = event => invitation(event.currentTarget, async () => {
   await invoke(() => bridge.copyInvitation($('#room').value));
@@ -146,7 +147,7 @@ function renderHistory() {
     button.onclick = () => {
       selectConversation(item.url, item.name, title);
       $('#conversation-description').textContent = 'Открывали ' + new Date(item.time).toLocaleString('ru-RU', { dateStyle: 'long', timeStyle: 'short' });
-      $('#call-message').textContent = 'Ссылка готова. Нажмите «Войти во встречу».';
+      $('#call-message').textContent = '';
       $('#room').focus();
     };
     list.append(button);
@@ -234,3 +235,33 @@ document.addEventListener('keydown', event => {
   if (event.key === ',') { event.preventDefault(); openSettings(); }
 });
 renderHistory(); updateConnection();
+
+const preflight = $('#lesson-preflight');
+async function checkPermissions() {
+  const button = $('#check-permissions'), list = $('#permission-list'), hint = $('#permission-hint');
+  button.disabled = true;
+  try {
+    const state = await invoke(() => bridge.permissions());
+    const names = { microphone: 'Микрофон', camera: 'Камера', screen: 'Показ экрана', accessibility: 'Управление мышью и клавиатурой' };
+    const labels = { granted: 'Разрешено', denied: 'Доступ закрыт', restricted: 'Ограничено системой', 'not-determined': 'Запрос при использовании' };
+    list.replaceChildren();
+    for (const [key, name] of Object.entries(names)) {
+      if (!(key in state)) continue;
+      const row = document.createElement('div');
+      const title = document.createElement('span'), value = document.createElement('strong');
+      title.textContent = name; value.textContent = labels[state[key]] || 'Статус неизвестен';
+      value.dataset.state = state[key]; row.append(title, value); list.append(row);
+    }
+    if (state.platform === 'darwin') {
+      hint.textContent = Object.values(state).some(v => v === 'denied' || v === 'restricted')
+        ? 'Откройте «Системные настройки» → «Конфиденциальность и безопасность». Для показа нужен доступ к записи экрана, для ввода ученика — «Универсальный доступ». После изменения macOS может попросить перезапустить приложение.'
+        : 'При входе вы сможете выбрать устройства. Ученик получает управление только с вашего согласия.';
+    } else {
+      hint.textContent = 'Камеру и микрофон можно проверить при входе. Экран выбирает преподаватель во время встречи.';
+    }
+  } catch { hint.textContent = 'Не удалось прочитать системные разрешения. Повторите проверку.'; }
+  finally { button.disabled = false; }
+}
+preflight.ontoggle = () => { if (preflight.open) checkPermissions(); };
+$('#check-permissions').onclick = checkPermissions;
+window.addEventListener('focus', () => { if (preflight.open && !$('#check-permissions').disabled) checkPermissions(); });

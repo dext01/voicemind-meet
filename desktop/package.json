@@ -1,6 +1,6 @@
 {
   "name": "voicemind-meet-desktop",
-  "version": "0.3.2",
+  "version": "0.4.1",
   "private": true,
   "description": "VoiceMind Meet desktop foundation: Jitsi calls and local AI workspace",
   "author": "VoiceMind",

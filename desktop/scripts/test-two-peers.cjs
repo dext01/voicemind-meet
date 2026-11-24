@@ -123,6 +123,46 @@ const { _electron } = require('playwright-core');
       assert.ok(colors.right[2] > 180 && colors.right[0] < 80, JSON.stringify(colors));
     }
     report.remoteVideoNotMirrored = true;
+    if (process.env.VM_TEST_PUBLIC_CHANNEL === '1') {
+      assert.equal(new URL(room).hostname, 'meet.ffmuc.net');
+      const [teacher, student] = calls;
+      await teacher.waitForFunction(() => Boolean(window.vmLesson));
+      await student.waitForFunction(() => Boolean(window.vmLesson));
+      await student.evaluate(() => {
+        window.APP.conference._room.on('conference.endpoint_message_received', (peer, packet) => {
+          if (packet.vmChannelProbe === 'test' && peer.getId() === window.APP.conference._room.getParticipants()[0]?.getId()) window.vmProbeReceived = true;
+        });
+      });
+      await teacher.evaluate(() => {
+        const room = window.APP.conference._room;
+        room.sendEndpointMessage(room.getParticipants()[0].getId(), {vmChannelProbe:'test'});
+      });
+      await student.waitForFunction(() => window.vmProbeReceived, undefined, {timeout:10000});
+      report.publicPeerChannel = true;
+      // A canvas carries only test pixels. No OS display is selected, so the
+      // receiving main process must deny the request before native input starts.
+      await teacher.evaluate(() => {
+        navigator.mediaDevices.getDisplayMedia = async () => {
+          const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 360;
+          const ctx = canvas.getContext('2d');
+          setInterval(() => { ctx.fillStyle='#123456'; ctx.fillRect(0,0,640,360); ctx.fillStyle='white'; ctx.fillText('VoiceMind test ' + Date.now(), 20,30); }, 120);
+          return canvas.captureStream(8);
+        };
+      });
+      await windows[0].mouse.move(610, 735);
+      await teacher.getByRole('button',{name:/share.*screen|демонстраци.*экрана|показ.*экран|поделиться экраном/i}).first().click({timeout:8000});
+      const request = student.locator('#vm-lesson-panel button');
+      await request.click({timeout:20000});
+      await student.getByText('Доступ не предоставлен',{exact:false}).waitFor({timeout:10000});
+      report.publicScreenAndControlDenial = true;
+      await windows[0].mouse.move(610, 735);
+      await teacher.getByRole('button',{name:/share.*screen|демонстраци.*экрана|показ.*экран|поделиться экраном/i}).first().click({timeout:8000});
+    }
+    if (process.env.VM_TEST_CLASSROOM === '1') {
+      assert.equal(new URL(process.env.VM_TEST_JITSI_ORIGIN).hostname, '127.0.0.1');
+      const timings = await require('./classroom-fixture.cjs')({ applications, calls, windows, scratch });
+      report.classroom = { ...timings, syntheticScreen: true, simulatedConsentAndOSInput: true, revoke: true, persistedAndExportedNotes: true };
+    }
     const artifacts = path.join(root, 'artifacts');
     await fs.mkdir(artifacts, { recursive: true });
     await windows[0].screenshot({ path: path.join(artifacts, 'two-peers.png') });
@@ -171,7 +211,7 @@ const { _electron } = require('playwright-core');
       if (windows[index].isClosed()) continue;
       console.error('Frame URL', call.url(), 'frame element', await windows[index].locator('iframe').count());
       console.error('Peer', index, (await call.locator('body').innerText()).slice(0, 5000));
-      console.error('Buttons', await call.getByRole('button').allTextContents());
+      console.error('Buttons', await call.getByRole('button').evaluateAll(items => items.map(b => b.getAttribute('aria-label') || b.textContent)));
       await fs.mkdir(path.join(root, 'artifacts'), { recursive: true });
       await windows[index].screenshot({ path: path.join(root, 'artifacts', `peer-failure-${index}.png`) });
     }
