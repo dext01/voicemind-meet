@@ -1,7 +1,8 @@
 'use strict';
 const { URL } = require('node:url');
+const { randomBytes } = require('node:crypto');
 const APP_ORIGIN = 'voicemind-app://desktop';
-const ASSETS = new Set(['/index.html', '/app.js', '/style.css', '/icon.svg']);
+const ASSETS = new Set(['/index.html', '/access.html', '/access.js', '/lesson.js', '/app.js', '/history.js', '/style.css', '/icon.svg', '/call.html', '/call.js', '/call.css', '/picker.html', '/picker.js', '/picker.css']);
 
 function uiAsset(raw) {
   const u = new URL(raw);
@@ -30,6 +31,10 @@ function conferenceURL(raw, allowed) {
   u.hash = '';
   return u.href;
 }
+function createRoom(host, allowed) {
+  if (!allowed.includes(host)) throw new Error('Выберите разрешённый сервер');
+  return conferenceURL(`https://${host}/VoiceMind-${randomBytes(16).toString('hex')}`, allowed);
+}
 function networkAllowed(raw, hosts) {
   try {
     const u = new URL(raw);
@@ -39,8 +44,17 @@ function networkAllowed(raw, hosts) {
 function navigationAllowed(raw, origin) {
   try { const u = new URL(raw); return u.origin === origin && !u.username && !u.password; } catch { return false; }
 }
+function isCallExit(raw, origin) {
+  try { return navigationAllowed(raw, origin) && new URL(raw).pathname === '/'; } catch { return false; }
+}
+function privateServer(raw) {
+  if (typeof raw !== 'string' || raw.length > 300) throw new Error('Нужен HTTPS-адрес сервера');
+  const u = new URL(raw);
+  if (u.protocol !== 'https:' || u.username || u.password || u.pathname !== '/' || u.search || u.hash) throw new Error('Укажите HTTPS-адрес без комнаты и параметров');
+  return authority(u.host);
+}
 function localOrigin(port) {
   if (!/^\d{1,5}$/.test(String(port)) || Number(port) < 1 || Number(port) > 65535) throw new Error('Некорректный локальный порт');
   return `http://127.0.0.1:${Number(port)}`;
 }
-module.exports = { APP_ORIGIN, uiAsset, trustedSender, hostList, conferenceURL, networkAllowed, navigationAllowed, localOrigin };
+module.exports = { APP_ORIGIN, uiAsset, trustedSender, hostList, conferenceURL, createRoom, networkAllowed, navigationAllowed, isCallExit, privateServer, localOrigin };

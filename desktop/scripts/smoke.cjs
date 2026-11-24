@@ -9,7 +9,7 @@ const { _electron } = require('playwright-core');
 
 (async () => {
   const root = path.resolve(__dirname, '..'); const packaged = process.argv.includes('--packaged');
-  const live = packaged || process.argv.includes('--live');
+  const live = process.argv.includes('--live');
   if (packaged && process.argv.includes('--jitsi')) throw new Error('Packaged smoke never opens real media devices');
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'vm-desktop-smoke-'));
   const artifacts = path.join(root, 'artifacts'); await fs.mkdir(artifacts, { recursive: true });
@@ -33,8 +33,11 @@ const { _electron } = require('playwright-core');
     }
     const env = { ...process.env, VOICEMIND_DESKTOP_TEST: '1', VOICEMIND_DESKTOP_DATA: scratch };
     delete env.ELECTRON_RUN_AS_NODE;
-    const binary = packaged ? path.join(root, 'dist/VoiceMind Meet-darwin-arm64/VoiceMind Meet.app/Contents/MacOS/VoiceMind Meet') : require('electron');
-    application = await _electron.launch({ executablePath: binary, args: packaged ? [] : [root], env });
+    const packagedRoot = path.join(root, `dist/VoiceMind Meet-${process.platform}-${process.arch}`);
+    const packagedBinary = process.platform === 'darwin' ? path.join(packagedRoot, 'VoiceMind Meet.app/Contents/MacOS/VoiceMind Meet') : path.join(packagedRoot, 'VoiceMind Meet.exe');
+    const binary = process.env.VM_TEST_EXECUTABLE || (packaged ? packagedBinary : require('electron'));
+    application = await _electron.launch({ executablePath: binary, args: packaged ? [`--user-data-dir=${scratch}`] : [root], env });
+    assert.equal(await fs.realpath(await application.evaluate(({ app }) => app.getPath('userData'))), await fs.realpath(scratch));
     const page = await application.firstWindow(); const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     if (packaged) {
@@ -42,15 +45,22 @@ const { _electron } = require('playwright-core');
       await application.evaluate(({ app, dialog }, data) => {
         app.setPath('userData', data.scratch);
         dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [data.runtime] });
-      }, { scratch, runtime: path.resolve(root, '..') });
-      await page.locator('summary').click(); await page.locator('#choose-runtime').click();
+      }, { scratch, runtime: live ? path.resolve(root, '..') : path.join(scratch, 'runtime') });
+      await page.locator('#open-settings').click(); await page.locator('#workspace summary').click(); await page.locator('#choose-runtime').click(); await page.locator('#close-settings').click();
     }
     await page.waitForFunction(() => document.querySelector('#runtime-badge')?.textContent === 'Готово', undefined, { timeout: 20000 });
     assert.equal(await page.evaluate(() => typeof require), 'undefined');
     assert.equal(await page.evaluate(() => typeof process), 'undefined');
-    assert.deepEqual(await page.evaluate(() => Object.keys(window.voiceMind).sort()), ['chooseRuntime', 'openCall', 'openNotes', 'start', 'status']);
+    assert.deepEqual(await page.evaluate(() => Object.keys(window.voiceMind).sort()), ['addServer', 'callState', 'chooseRuntime', 'connectionSettings', 'copyInvitation', 'createRoom', 'deleteLesson', 'exportLesson', 'focusCall', 'lesson', 'lessons', 'onCallState', 'onLessonEnded', 'openCall', 'openNotes', 'permissions', 'saveLesson', 'start', 'status']);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.screenshot({ path: path.join(artifacts, live ? 'desktop-live.png' : 'desktop-fixture.png') });
+    await page.locator('#create-room').click();
+    await page.waitForFunction(() => document.querySelector('#room').value.includes('/VoiceMind-'));
+    assert.match(await page.locator('#room').inputValue(), /^https:\/\/meet\.ffmuc\.net\/VoiceMind-[a-f0-9]{32}$/);
+    const invalidCopy = await page.evaluate(() => window.voiceMind.copyInvitation('https://evil.test/room'));
+    assert.equal(invalidCopy.ok, false);
+    await page.locator('#open-settings').click();
+    await page.locator('#workspace').evaluate(element => { element.open = true; });
     const blocked = await page.evaluate(() => window.voiceMind.openCall('https://evil.test/room'));
     assert.equal(blocked.ok, false);
     const next = application.waitForEvent('window'); await page.locator('#open-notes').click();
@@ -59,6 +69,7 @@ const { _electron } = require('playwright-core');
     assert.equal(await notes.evaluate(() => typeof window.voiceMind), 'undefined');
     assert.equal(await notes.evaluate(() => typeof require), 'undefined');
     await notes.close();
+    await page.locator('#close-settings').click();
     if (process.argv.includes('--jitsi')) {
       const room = 'https://meet.ffmuc.net/VoiceMindDesktopSynthetic' + Date.now();
       const nextCall = application.waitForEvent('window');
@@ -78,7 +89,7 @@ const { _electron } = require('playwright-core');
     }));
     for (const p of preferences) assert.deepEqual(p, { sandbox: true, nodeIntegration: false, contextIsolation: true });
     assert.deepEqual(errors, []);
-    const report = { mode: packaged ? 'packaged app + local pilot' : live ? 'local pilot' : 'fake backend', jitsiJoined: process.argv.includes('--jitsi'), javascriptErrors: errors, preferences,
+    const report = { mode: `${packaged ? 'packaged app' : 'development app'} + ${live ? 'local pilot' : 'fake backend'}`, jitsiJoined: process.argv.includes('--jitsi'), javascriptErrors: errors, preferences,
       checks: ['local interface', 'no Node in renderer', 'finite bridge', 'untrusted call rejected', 'notes window isolated', 'no horizontal overflow'] };
     await fs.writeFile(path.join(artifacts, packaged ? 'smoke-packaged.json' : live ? 'smoke-live.json' : 'smoke-fixture.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 2));

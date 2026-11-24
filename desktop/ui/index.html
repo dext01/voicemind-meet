@@ -1,7 +1,105 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VoiceMind Meet</title><link rel="stylesheet" href="/style.css"><link rel="icon" href="/icon.svg"></head><body>
-<aside class="sidebar"><a class="brand" href="/index.html"><img src="/icon.svg" alt="">VoiceMind <b>Meet</b></a><div class="sidebar-body"><span class="eyebrow">Ваше пространство</span><h2>Важное остаётся<br>у вас.</h2><p>Звонки с командой.<br>Обработка записей —<br>на этом компьютере.</p><div class="privacy"><span class="pulse"></span> Без облачного ИИ</div></div><p class="build">Desktop · первый этап<br><span>Версия 0.1.0</span></p></aside>
-<main><header><div><span class="eyebrow">Начните с разговора</span><h1>Встретиться.<br>Сохранить главное.</h1></div><span class="preview">Предварительная сборка</span></header>
-<section class="call-card"><div class="section-label"><span class="number">01</span><h2>Видеовстреча</h2></div><p>Откройте комнату Jitsi. Звонок работает в отдельном окне приложения.</p><form id="call-form"><label for="room">Ссылка на комнату</label><div class="input-row"><input id="room" type="url" placeholder="https://meet.ffmuc.net/наша-встреча" required maxlength="1500"><button class="primary" type="submit">Открыть звонок →</button></div><p id="call-error" class="error" role="alert" hidden></p></form><p class="subtle" id="allowed-hosts"></p><p class="note">В этой сборке звонок ещё не передаёт звук в локальную расшифровку. Для готовой записи используйте раздел протоколов. Сквозное шифрование этой интеграции ещё не проверено.</p></section>
-<section class="workspace-card"><div class="section-label"><span class="number">02</span><h2>Локальные протоколы</h2><span id="runtime-badge" class="badge">Проверяю…</span></div><p>Загрузите аудио или видео, проверьте решения и задачи, сохраните результат для команды.</p><div class="checks"><div><span id="asr-light" class="light"></span>Распознавание</div><div><span id="llm-light" class="light"></span>Протокол</div><div>Обработка на этом компьютере</div></div><p id="runtime-message" role="status"></p><div class="actions"><button id="open-notes" class="primary" disabled>Открыть протоколы</button><button id="start-runtime" hidden>Запустить локальное ядро</button><button id="refresh">Проверить</button></div><details><summary>Подключение существующей установки</summary><p>Первый каркас использует уже установленное локальное ядро VoiceMind. Автоматическая установка моделей и переносимый runtime появятся в следующем этапе.</p><p id="runtime-path" class="path"></p><button id="choose-runtime">Выбрать каталог ядра</button></details></section>
-<footer>Данные заметок остаются в выбранной локальной установке. Звук звонка передаётся через указанный Jitsi. Системные разрешения на камеру и микрофон запрашиваются отдельно.</footer>
-</main><script src="/app.js"></script></body></html>
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>VoiceMind Meet</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="/icon.svg">
+</head>
+<body>
+  <div class="app-layout">
+    <aside class="sidebar" aria-label="Недавние разговоры">
+      <div class="sidebar-brand"><img src="/icon.svg" alt=""><strong>VoiceMind <span>Meet</span></strong></div>
+      <button id="create-room" class="new-conversation" type="button"><span aria-hidden="true">+</span> Новый разговор</button>
+      <label class="sr-only" for="history-search">Поиск по разговорам</label>
+      <input id="history-search" type="search" placeholder="Поиск по разговорам" autocomplete="off">
+      <div class="sidebar-heading"><h2>Недавние</h2><button id="clear-history" class="text-button" type="button" hidden>Очистить</button></div>
+      <div id="history-list" class="history-list"></div>
+      <p id="history-empty" class="history-empty">Пока нет разговоров.<br>Они появятся здесь после открытия встречи.</p>
+      <div class="sidebar-bottom"><p>Названия и ссылки хранятся<br>только на этом устройстве</p><span class="version">Версия 0.4.1</span></div>
+    </aside>
+    <main>
+      <header class="toolbar"><span>Занятия</span><button id="open-settings" type="button" aria-haspopup="dialog">Настройки</button></header>
+      <div class="conversation">
+        <div id="active-call" class="notice" hidden><span id="active-call-message" role="status">Окно встречи открыто</span><button id="return-to-call" type="button">Вернуться к встрече</button></div>
+        <p id="call-recovery" class="error" role="alert" hidden></p>
+        <section class="intro">
+          <div class="conversation-symbol" aria-hidden="true"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="5" width="12" height="14" rx="3"/><path d="m15 10 6-4v12l-6-4" stroke-linejoin="round"/></svg></div>
+          <h1 id="conversation-title">Встреча с учеником</h1>
+          <p id="conversation-description">Создайте разговор или присоединитесь по ссылке.</p>
+        </section>
+        <section class="call-card" aria-label="Подключение к разговору">
+          <form id="call-form">
+            <label for="room">Ссылка на встречу</label>
+            <input id="room" type="url" placeholder="Вставьте https://…" required maxlength="1500" autocomplete="off" spellcheck="false" aria-describedby="call-help">
+            <div class="actions">
+              <button id="join-call" class="primary" type="submit">Войти во встречу</button>
+              <button id="copy-invitation" type="button" disabled>Скопировать ссылку</button>
+            </div>
+          </form>
+          <p id="call-message" role="status" aria-live="polite"></p>
+          <p id="call-error" class="error" role="alert" hidden></p>
+          <p id="call-help" class="call-help">Для работы в OneNote откройте приглашение в VoiceMind Meet на обоих компьютерах.</p>
+          <details id="conversation-details" hidden>
+            <summary>Название и история</summary>
+            <label for="meeting-name">Название только для вас</label>
+            <input id="meeting-name" type="text" maxlength="80" placeholder="Например, занятия с Сашей" autocomplete="off">
+            <p class="field-note">Сохраняется при выходе из поля. Собеседник его не видит.</p>
+            <button id="forget-meeting" class="text-button" type="button" hidden>Убрать из недавних</button>
+          </details>
+        </section>
+        <details id="lesson-preflight" class="call-card">
+          <summary>Разрешения перед уроком</summary>
+          <div id="permission-list"></div>
+          <p id="permission-hint" role="status"></p>
+          <button id="check-permissions" type="button">Проверить снова</button>
+        </details>
+        <details id="lesson-book" class="call-card">
+          <summary>Итоги занятий</summary>
+          <p id="lesson-empty">После первого звонка здесь можно записать итоги и задание для ученика.</p>
+          <div id="lesson-editor" hidden>
+            <label for="lesson-select">Занятие</label><div class="select-wrap"><select id="lesson-select"></select></div>
+            <label for="lesson-topic">Тема</label><input id="lesson-topic" maxlength="50000">
+            <label for="lesson-outcome">Что сделали на уроке</label><textarea id="lesson-outcome" rows="3" maxlength="50000"></textarea>
+            <label for="lesson-homework">Домашнее задание</label><textarea id="lesson-homework" rows="3" maxlength="50000"></textarea>
+            <div class="actions"><button id="lesson-save" class="primary">Сохранить</button><button id="lesson-discard" hidden>Сбросить черновик</button><button id="lesson-export">Сохранить копию .txt</button><button id="lesson-delete" class="text-button">Удалить урок</button></div>
+          </div><p id="lesson-status" role="status"></p>
+        </details>
+        <p class="connection-note" id="connection-note">Связь через meet.ffmuc.net · Jitsi</p>
+        <p class="privacy-summary">Ссылку передавайте только участникам.<br>Запись и ИИ-протокол в этом звонке не включены.</p>
+        <div id="history-notice" class="notice" hidden><span id="history-message" role="status"></span><button id="undo-history" type="button">Вернуть</button><button id="dismiss-history" class="text-button" type="button" aria-label="Закрыть уведомление">Закрыть</button></div>
+      </div>
+    </main>
+  </div>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="dialog-heading"><h2 id="settings-title">Настройки</h2><button id="close-settings" type="button" autofocus>Готово</button></div>
+    <section class="settings-section">
+      <h3>Связь</h3>
+      <label for="server">Сервер для новых встреч</label>
+      <div class="select-wrap"><select id="server"><option value="meet.ffmuc.net">meet.ffmuc.net</option></select></div>
+      <p>По умолчанию используем публичный Jitsi-сервер. Его доступность зависит от оператора. Уже созданные ссылки сохраняют свой сервер.</p>
+      <details class="private-server"><summary>Добавить свой сервер</summary><p>Нужен работающий Jitsi-сервер с доверенным HTTPS-сертификатом и доступом из сети участников.</p><label for="private-server">HTTPS-адрес</label><input id="private-server" type="url" placeholder="https://meet.example.org"><button id="add-server" type="button">Добавить сервер</button></details>
+      <p id="settings-message" role="status"></p><p id="settings-error" class="error" role="alert" hidden></p>
+    </section>
+    <section class="settings-section privacy-note">
+      <h3>Приватность</h3>
+      <p>Статус сквозного шифрования эта версия автоматически не проверяет. Доступные настройки защиты находятся в меню встречи.</p>
+      <p>История на этом устройстве содержит ссылки и ваши названия, без записи разговора. Ручные итоги хранятся отдельно. Чтобы удалить их, откройте «Итоги занятий» и выберите «Удалить урок».</p>
+      <p>Дополнительное шумоподавление VoiceMind не включено. Jitsi и система могут применять свою обработку звука.</p>
+    </section>
+    <details class="workspace-card" id="workspace">
+      <summary>Локальные протоколы · дополнительно</summary>
+      <div class="section-label"><h3>Обработка готовой записи</h3><span id="runtime-badge" class="badge">Проверяю…</span></div>
+      <p>Этот раздел подключает отдельно установленное ядро VoiceMind. Для звонков оно не требуется.</p>
+      <div class="checks"><span><i id="asr-light" class="light"></i>Распознавание</span><span><i id="llm-light" class="light"></i>Протокол</span></div>
+      <p id="runtime-message" role="status"></p>
+      <div class="actions"><button id="open-notes" disabled>Открыть протоколы</button><button id="start-runtime" hidden>Запустить ядро</button><button id="refresh">Проверить</button></div>
+      <p id="runtime-path" class="path"></p><button id="choose-runtime">Выбрать каталог ядра</button>
+    </details>
+  </dialog>
+  <script src="/history.js"></script>
+  <script src="/app.js"></script>
+  <script src="/lesson.js"></script>
+</body>
+</html>

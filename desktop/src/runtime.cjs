@@ -30,8 +30,9 @@ async function configuration(root) {
 function request(config, route, method = 'GET', timeout = 5000) {
   // No caller-provided URL, host, headers or body can reach this transport.
   if (!['/api/health', '/api/session', '/api/admin/launch-ticket'].includes(route)) return Promise.reject(new Error('Unsupported local operation'));
+  let deadline;
   return new Promise((resolve, reject) => {
-    const req = http.request(config.origin + route, { method, timeout,
+    const req = http.request(config.origin + route, { method,
       headers: { Authorization: 'Basic ' + Buffer.from('desktop:' + config.password).toString('base64'), 'Content-Type': 'application/json' } }, res => {
       const chunks = []; let length = 0;
       res.on('data', chunk => {
@@ -46,14 +47,26 @@ function request(config, route, method = 'GET', timeout = 5000) {
       });
     });
     req.on('error', () => reject(new Error('Локальное ядро не отвечает')));
-    req.on('timeout', () => req.destroy(new Error('timeout')));
+    // A socket inactivity timeout can be kept alive indefinitely by partial data.
+    deadline = setTimeout(() => {
+      reject(new Error('Локальное ядро не отвечает'));
+      req.destroy();
+    }, timeout);
     req.end(method === 'POST' ? '{}' : undefined);
-  });
+  }).finally(() => clearTimeout(deadline));
 }
 
 class Runtime {
   constructor(root) { this.root = root; this.config = null; this.starting = null; }
-  async read() { this.config = await configuration(this.root); return this.config; }
+  async read() {
+    try { this.config = await configuration(this.root); return this.config; }
+    catch (error) { this.config = null; throw error; }
+  }
+  async callConfiguration() {
+    // Calling and sharing invitations must not wait for optional AI health checks.
+    try { const { hosts, resources } = await this.read(); return { hosts, resources }; }
+    catch { return { hosts: ['meet.ffmuc.net', 'meet.jit.si'], resources: ['web-cdn.jitsi.net'] }; }
+  }
   async status() {
     try {
       const config = await this.read();
@@ -65,7 +78,7 @@ class Runtime {
         root: config.root, workspace: session.workspace,
         whisper: health.whisper === true, llm: health.llm === true, browser: health.browser === true,
         busy: health.live + health.joining + health.processing, hosts: config.hosts,
-        encryption: 'not-verified', capture: 'not-integrated', version: '0.1.0' };
+        encryption: 'not-verified', capture: 'not-integrated', version: require('../package.json').version };
     } catch (error) {
       return { connected: false, ready: false, root: this.root, message: error.message,
         hosts: this.config?.hosts || ['meet.ffmuc.net', 'meet.jit.si'], capture: 'not-integrated', encryption: 'not-verified' };
