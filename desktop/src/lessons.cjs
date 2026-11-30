@@ -27,7 +27,8 @@ class Lessons {
     } finally { await fs.rm(tmp, { force: true }); }
     return lesson;
   }
-  create() {
+  create(role = 'tutor') {
+    if (!['tutor', 'student'].includes(role)) throw Error('Неверная роль');
     return this.serialize(async () => {
       await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
       const file = path.join(this.directory, 'owner-id');
@@ -38,7 +39,7 @@ class Lessons {
         ownerId = randomUUID(); await fs.writeFile(file, ownerId, { mode: 0o600, flag: 'wx' });
       }
       return this.write({ id: randomUUID(), ownerId, participants: [], createdAt: Date.now(), startedAt: null,
-      endedAt: null, status: 'draft', topic: '', outcome: '', homework: '', revision: 0, updatedAt: null });
+      endedAt: null, role, status: 'draft', topic: '', outcome: '', homework: '', revision: 0, updatedAt: null });
     });
   }
   participants(id, present) {
@@ -94,7 +95,11 @@ class Lessons {
   save(data) {
     return this.serialize(async () => {
       const lesson = await this.read(data?.id);
-      if (lesson.revision !== data.revision) throw Error('Итоги уже изменились. Откройте урок заново.');
+      if (lesson.role === 'student') throw Error('Итоги оформляет преподаватель');
+      if (lesson.revision !== data.revision) {
+        const error = Error('Итоги уже изменились. Сбросьте черновик и внесите правки заново.');
+        error.vmCode = 'CONFLICT'; throw error;
+      }
       if (fields.some(key => typeof data[key] !== 'string') ||
         fields.reduce((sum, key) => sum + data[key].length, 0) > config.max_notes_chars) throw Error('Максимум 50 000 символов на урок');
       if (!fields.some(key => data[key].trim())) throw Error('Заполните хотя бы одно поле');

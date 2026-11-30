@@ -2,7 +2,7 @@
 const { URL } = require('node:url');
 const { randomBytes } = require('node:crypto');
 const APP_ORIGIN = 'voicemind-app://desktop';
-const ASSETS = new Set(['/index.html', '/access.html', '/access.js', '/lesson.js', '/app.js', '/history.js', '/style.css', '/icon.svg', '/call.html', '/call.js', '/call.css', '/picker.html', '/picker.js', '/picker.css']);
+const ASSETS = new Set(['/index.html', '/access.html', '/consent.html', '/consent.js', '/consent.css', '/access.js', '/lesson.js', '/app.js', '/history.js', '/style.css', '/icon.svg', '/call.html', '/call.js', '/call.css', '/picker.html', '/picker.js', '/picker.css']);
 
 function uiAsset(raw) {
   const u = new URL(raw);

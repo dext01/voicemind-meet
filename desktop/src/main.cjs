@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
-const { APP_ORIGIN, uiAsset, trustedSender, conferenceURL, createRoom, networkAllowed, navigationAllowed, privateServer } = require('./policy.cjs');
+const { APP_ORIGIN, uiAsset, trustedSender, conferenceURL, createRoom, networkAllowed, navigationAllowed } = require('./policy.cjs');
 const { Lessons, lessonText } = require('./lessons.cjs');
 const { hostList } = require('./policy.cjs');
 const { Runtime } = require('./runtime.cjs');
@@ -23,7 +23,7 @@ let home, notes, call, runtime;
 let lessons, activeLesson;
 const invitations = new Set();
 const managedHosts = process.env.VM_ALLOWED_HOSTS ? hostList(process.env.VM_ALLOWED_HOSTS) : null;
-let callOpening = false, customHosts = [];
+let callOpening = false;
 let quitting = false, callFailure = '';
 const profilePath = () => path.join(app.getPath('userData'), 'runtime.json');
 
@@ -96,7 +96,7 @@ function focusCall() {
 async function callConfiguration() {
   if (managedHosts) return { hosts: managedHosts, resources: hostList(process.env.VM_RESOURCE_HOSTS, []) };
   const config = await runtime.callConfiguration();
-  return { ...config, hosts: [...new Set([...customHosts, ...config.hosts])] };
+  return config;
 }
 async function openCall(raw) {
   if (callOpening || (call && !call.isDestroyed())) throw new Error('Сначала завершите открытый звонок или нажмите «Вернуться к встрече».');
@@ -107,10 +107,11 @@ async function openCall(raw) {
     if (quitting) throw new Error('Открытие встречи отменено при выходе из приложения.');
     const url = conferenceURL(raw, config.hosts);
     const host = new URL(url).host;
-    const resources = customHosts.includes(host) ? [] : config.resources;
-    lesson = await lessons.create(); activeLesson = lesson.id;
+    const resources = config.resources;
+    const isOrganizer = invitations.has(url);
+    lesson = await lessons.create(isOrganizer ? 'tutor' : 'student'); activeLesson = lesson.id;
     const window = await createMeeting({ room: url, hosts: [host, ...resources], secureWindow, testMode, embedded: host !== 'meet.ffmuc.net',
-      isOrganizer: invitations.has(url), onParticipants: people => lessons.participants(lesson.id, people).catch(() => {}),
+      isOrganizer, onParticipants: people => lessons.participants(lesson.id, people).catch(() => {}),
       onJoined: () => lessons.transition(lesson.id, 'active').catch(() => {}),
       isQuitting: () => quitting,
       returnHome: (message = '') => {
@@ -141,30 +142,14 @@ async function openCall(raw) {
 }
 async function desktopStatus() {
   const status = await runtime.status();
-  return { ...status, hosts: managedHosts || [...new Set([...customHosts, ...status.hosts])], managed: Boolean(managedHosts) };
-}
-async function addServer(raw) {
-  if (managedHosts) throw Error('Список серверов задан для этого пилота');
-  const host = privateServer(raw);
-  if (customHosts.includes(host)) return { ...(await desktopStatus()), serverAdded: true };
-  if (customHosts.length >= 16) throw new Error('Сохранено слишком много серверов');
-  const { response } = await dialog.showMessageBox(home, { type: 'question',
-    message: 'Добавить собственный сервер?', detail: `https://${host}\nС этого адреса загружается клиент встречи. Добавляйте только сервер, которому доверяете. HTTPS-сертификат должен быть доверенным для ОС.`,
-    buttons: ['Отмена', 'Добавить'], defaultId: 0, cancelId: 0 });
-  if (response !== 1) return { ...(await desktopStatus()), serverAdded: false };
-  const updated = [...customHosts, host];
-  await fs.mkdir(app.getPath('userData'), { recursive: true, mode: 0o700 });
-  const file = path.join(app.getPath('userData'), 'servers.json');
-  await fs.writeFile(file + '.tmp', JSON.stringify(updated), { mode: 0o600 });
-  await fs.rename(file + '.tmp', file); customHosts = updated;
-  return { ...(await desktopStatus()), serverAdded: true };
+  return { ...status, hosts: managedHosts || status.hosts, managed: true };
 }
 
 function handle(name, fn) {
   ipcMain.handle(name, async (event, ...args) => {
     if (!trustedSender(event, home?.webContents)) throw new Error('Операция недоступна этому окну');
     try { return { ok: true, value: await fn(...args) }; }
-    catch (error) { return { ok: false, error: String(error.message).slice(0, 300) }; }
+    catch (error) { return { ok: false, error: { code: error.vmCode || 'OPERATION_FAILED', message: String(error.message).slice(0, 300), retryable: error.retryable === true } }; }
   });
 }
 async function createHome() {
@@ -198,17 +183,17 @@ else {
     }
     runtime = new Runtime(await loadProfile());
     try {
-      const file = path.join(app.getPath('userData'), 'servers.json');
-      if ((await fs.stat(file)).size <= 8192) {
-        const saved = JSON.parse(await fs.readFile(file, 'utf8'));
-        if (Array.isArray(saved) && saved.length <= 16) customHosts = saved.map(host => privateServer('https://' + host));
+      const saved = JSON.parse(await fs.readFile(path.join(app.getPath('userData'), 'invitations.json'), 'utf8'));
+      if (Array.isArray(saved) && saved.length <= 512) for (const url of saved) {
+        try { invitations.add(conferenceURL(url, (await callConfiguration()).hosts)); } catch {}
       }
-    } catch { customHosts = []; }
+    } catch {}
     handle('vm:lessons', () => lessons.list());
     handle('vm:lesson', id => lessons.read(id));
     handle('vm:save-lesson', data => lessons.save(data));
     handle('vm:export-lesson', async id => {
       const lesson = await lessons.read(id);
+      if (lesson.role === 'student') throw Error('Итоги оформляет преподаватель');
       if (!lesson.revision) throw Error('Сначала сохраните итоги');
       const result = await dialog.showSaveDialog(home, { title: 'Сохранить копию для ученика',
         defaultPath: 'Урок-' + new Date(lesson.createdAt).toISOString().slice(0,10) + '.txt',
@@ -238,7 +223,6 @@ else {
       return state;
     });
     handle('vm:status', desktopStatus);
-    handle('vm:add-server', addServer);
     handle('vm:start', () => runtime.start());
     handle('vm:choose-runtime', chooseRuntime);
     handle('vm:notes', openNotes);
@@ -250,6 +234,10 @@ else {
       const room = createRoom(host, (await callConfiguration()).hosts);
       invitations.add(room);
       if (invitations.size > 512) invitations.delete(invitations.values().next().value);
+      const file = path.join(app.getPath('userData'), 'invitations.json');
+      await fs.mkdir(app.getPath('userData'), { recursive: true, mode: 0o700 });
+      await fs.writeFile(file + '.tmp', JSON.stringify([...invitations]), { mode: 0o600 });
+      await fs.rename(file + '.tmp', file);
       return room;
     });
     handle('vm:copy-invitation', async raw => {

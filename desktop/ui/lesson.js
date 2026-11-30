@@ -2,7 +2,7 @@
 (() => {
   const book = $('#lesson-book'), picker = $('#lesson-select'), status = $('#lesson-status');
   const fields = ['topic','outcome','homework'];
-  let current, dirty = false, busy = false;
+  let current, dirty = false, busy = false, draftRevision;
   const draftKey = id => 'voicemind-lesson-draft:' + id;
   const lastDraft = 'voicemind-last-lesson-draft';
   let draftStored = false;
@@ -14,19 +14,19 @@
     if (getStored(lastDraft) === id) localStorage.removeItem(lastDraft);
   }
   function formData() {
-    const data = { id: current.id, revision: current.revision };
+    const data = { id: current.id, revision: draftRevision };
     for (const field of fields) data[field] = $('#lesson-' + field).value;
     return data;
   }
   function message(text) { status.textContent = text; }
   function controls() {
     picker.disabled = busy;
-    $('#lesson-save').disabled = busy || !dirty;
-    $('#lesson-export').disabled = busy || dirty || !current?.revision;
+    $('#lesson-save').disabled = busy || !dirty || current?.role === 'student';
+    $('#lesson-export').disabled = busy || dirty || !current?.revision || current?.role === 'student';
     $('#lesson-delete').disabled = busy || !current;
     $('#lesson-discard').hidden = !dirty;
     $('#lesson-discard').disabled = busy;
-    for (const field of fields) $('#lesson-' + field).disabled = busy;
+    for (const field of fields) $('#lesson-' + field).disabled = busy || current?.role === 'student';
   }
   async function action(fn) {
     if (busy) return;
@@ -36,15 +36,18 @@
   }
   async function load(id) {
     const item = await invoke(() => bridge.lesson(id));
-    current = item; picker.value = id;
+    current = item; draftRevision = item.revision; picker.value = id;
     let draft;
     try { draft = JSON.parse(getStored(draftKey(id))); } catch { /* A damaged draft must not hide saved notes. */ }
     const valid = draft?.id === id && Number.isSafeInteger(draft.revision) && fields.every(key => typeof draft[key] === 'string');
     dirty = Boolean(valid && fields.some(key => draft[key] !== item[key]));
     draftStored = dirty;
+    if (dirty) draftRevision = draft.revision;
     for (const field of fields) $('#lesson-' + field).value = dirty ? draft[field] : item[field];
-    if (dirty) {
-      message(draft.revision === item.revision ? 'Черновик восстановлен на этом компьютере' : 'Сохранённые итоги изменились. Проверьте черновик перед сохранением.');
+    if (item.role === 'student') {
+      message('Итоги этого урока оформляет преподаватель.');
+    } else if (dirty) {
+      message(draft.revision === item.revision ? 'Черновик восстановлен на этом компьютере' : 'Сохранённые итоги изменились. Сбросьте черновик и внесите правки заново, чтобы не потерять новые данные.');
     } else {
       message(item.revision ? 'Сохранено на этом компьютере' : '');
     }

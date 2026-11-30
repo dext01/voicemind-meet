@@ -27,12 +27,9 @@ const { _electron } = require('playwright-core');
     for (const name of ['Anna', 'Igor']) {
       const dataPath = path.join(scratch, name);
       const localServer = process.env.VM_TEST_JITSI_ORIGIN;
-      if (localServer) {
-        assert.equal(new URL(localServer).hostname, '127.0.0.1');
-        await fs.mkdir(dataPath, { recursive: true });
-        await fs.writeFile(path.join(dataPath, 'servers.json'), JSON.stringify([new URL(localServer).host]));
-      }
-      const env = { ...process.env, VOICEMIND_DESKTOP_TEST: '1', VM_TEST_VIDEO_FILE: videoFile, VOICEMIND_DESKTOP_DATA: path.join(scratch, name) };
+      if (localServer) assert.equal(new URL(localServer).hostname, '127.0.0.1');
+      const env = { ...process.env, VOICEMIND_DESKTOP_TEST: '1', VM_TEST_VIDEO_FILE: videoFile, VOICEMIND_DESKTOP_DATA: path.join(scratch, name),
+        ...(localServer ? { VM_ALLOWED_HOSTS: new URL(localServer).host } : {}) };
       delete env.ELECTRON_RUN_AS_NODE;
       const application = await _electron.launch({ executablePath: require('electron'), args: [root], env });
       applications.push(application);

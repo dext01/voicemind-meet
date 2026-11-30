@@ -33,19 +33,12 @@ const assert = require('node:assert/strict');
   await page.keyboard.press('Escape'); assert.equal(await page.locator('#settings').isVisible(), false);
   assert.equal(await page.locator('#open-settings').evaluate(el => el === document.activeElement), true);
   await page.locator('#open-settings').click();
-  await page.locator('.private-server summary').click(); await page.locator('#private-server').fill('http://invalid.test'); await page.locator('#add-server').click(); await page.locator('#settings-error:visible').waitFor();
-  await app.evaluate(({dialog}) => { dialog.showMessageBox = async () => ({response:0}); dialog.showOpenDialog = async () => ({canceled:true,filePaths:[]}); });
-  await page.locator('#private-server').fill('https://example.test'); await page.locator('#add-server').click(); await page.getByText('Добавление сервера отменено.').waitFor();
+  assert.equal(await page.locator('.private-server').count(), 0);
+  assert.equal(await page.evaluate(() => typeof window.voiceMind.addServer), 'undefined');
+  await app.evaluate(({dialog}) => { dialog.showOpenDialog = async () => ({canceled:true,filePaths:[]}); });
   await page.locator('#workspace summary').click(); assert.equal(await page.locator('#open-notes').isDisabled(),true);
   await page.locator('#refresh').click(); await page.locator('#choose-runtime').click();
-  await app.evaluate(({dialog}) => { dialog.showMessageBox = async () => ({response:1}); });
-  await page.locator('#add-server').click(); await page.getByText('Сервер выбран для новых встреч.').waitFor();
-  assert.equal(await page.locator('#server').inputValue(),'example.test');
-  await page.locator('#close-settings').click(); await page.reload();
-  await page.waitForFunction(() => document.querySelector('#server').value === 'example.test');
-  await page.locator('#create-room').click();
-  await page.getByRole('heading',{ name:'Приглашение готово' }).waitFor();
-  assert.match(await page.locator('#room').inputValue(), /^https:\/\/example\.test\/VoiceMind-/);
+  await page.locator('#close-settings').click();
   // Seed only this isolated test profile; the user's real history is never touched.
   await page.evaluate(room => localStorage.setItem('voicemind-recent-meetings-v1', JSON.stringify([
     {url:room,time:Date.now(),name:'Занятие с Сашей'},
@@ -92,10 +85,17 @@ const assert = require('node:assert/strict');
   await restored.locator('#lesson-save').click();
   await restored.getByText('Сохранено на этом компьютере',{exact:true}).waitFor();
   assert.equal((await db.read(fixture.id)).homework,'Задача на завтра');
+  await restored.locator('#lesson-homework').fill('Старый черновик');
+  await db.save({id:fixture.id, revision:1, topic:'Новая версия', outcome:'', homework:'Новые итоги'});
+  await restored.reload(); await restored.locator('#lesson-book summary').click();
+  await restored.getByText(/Сохранённые итоги изменились/).waitFor();
+  await restored.locator('#lesson-save').click();
+  await restored.getByText(/Итоги уже изменились/).waitFor();
+  assert.equal((await db.read(fixture.id)).homework, 'Новые итоги');
   await restored.locator('#lesson-homework').fill('Ошибочный черновик');
   restored.once('dialog', d=>d.accept()); await restored.locator('#lesson-discard').click();
   await restored.getByText('Сохранено на этом компьютере',{exact:true}).waitFor();
-  assert.equal(await restored.locator('#lesson-homework').inputValue(),'Задача на завтра');
-  console.log('PASS create, copy, invalid link, join rejection, settings focus/Escape, server validation/cancel/accept/persistence, runtime controls, history migration/rename/search/reload/delete/undo, safe text, keyboard search, 720px layout, no page errors');
+  assert.equal(await restored.locator('#lesson-homework').inputValue(),'Новые итоги');
+  console.log('PASS create, copy, invalid link, join rejection, settings focus/Escape, fixed server allowlist and stale draft conflict, runtime controls, history migration/rename/search/reload/delete/undo, safe text, keyboard search, 720px layout, no page errors');
  } finally { await app.close(); await fs.rm(scratch,{recursive:true,force:true}); }
 })().catch(error => { console.error(error); process.exitCode=1; });

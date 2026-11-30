@@ -20,7 +20,7 @@ $('#return-to-call').onclick = async () => {
   try { await invoke(() => bridge.focusCall()); }
   catch (error) { $('#call-recovery').textContent = error.message; $('#call-recovery').hidden = false; }
 };
-async function invoke(fn) { const result = await fn(); if (!result.ok) throw new Error(result.error); return result.value; }
+async function invoke(fn) { const result = await fn(); if (!result.ok) throw new Error(result.error?.message || 'Операция не выполнена'); return result.value; }
 function render(status) {
   $('#runtime-badge').textContent = status.ready ? 'Готово' : status.connected ? 'Требует внимания' : 'Не подключено';
   $('#runtime-badge').className = 'badge ' + (status.ready ? 'good' : '');
@@ -30,7 +30,6 @@ function render(status) {
   $('#runtime-path').textContent = status.root || 'Каталог ядра пока не выбран';
   $('#open-notes').disabled = !status.notes_available;
   $('#start-runtime').hidden = status.connected || !status.root;
-  $('.private-server').hidden = status.managed === true;
   renderServers(status);
 }
 function renderServers(status) {
@@ -103,13 +102,6 @@ $('#copy-invitation').onclick = event => invitation(event.currentTarget, async (
   $('#call-message').textContent = 'Ссылка скопирована. Отправьте её другу.';
 });
 
-$('#add-server').onclick = event => invitation(event.currentTarget, async () => {
-  const result = await invoke(() => bridge.addServer($('#private-server').value));
-  render(result);
-  if (result.serverAdded) { $('#server').value = new URL($('#private-server').value).host; rememberServer(); }
-  updateConnection();
-  $('#settings-message').textContent = result.serverAdded ? 'Сервер выбран для новых встреч.' : 'Добавление сервера отменено.';
-}, 'settings');
 
 function readHistory() {
   try { return MeetingHistory.normalize(JSON.parse(localStorage.getItem(MeetingHistory.key) || '[]')); }

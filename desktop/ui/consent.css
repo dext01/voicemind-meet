@@ -1,0 +1,2 @@
+body { font: 15px system-ui, sans-serif; padding: 16px 20px; color: #17251d; background: #fff; }
+h1 { font-size: 19px; } p { line-height: 1.4; } label { display: block; } input { font: inherit; width: 90px; margin-top: 8px; } div { display: flex; justify-content: flex-end; gap: 10px; } button { font: inherit; padding: 8px 14px; } #error { color: #a22; min-height: 1.4em; }

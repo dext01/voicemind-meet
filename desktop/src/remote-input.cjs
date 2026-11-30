@@ -23,14 +23,16 @@ class RemoteInput {
     if (!selected || selected.id !== id || !id.startsWith('screen:') || this.now() - this.lastBeat > 4000) return { error: 'Сначала включите демонстрацию всего экрана' };
     this.pending = true; const epoch = this.epoch;
     try {
-      if (!await this.consent() || epoch !== this.epoch || this.source() !== selected || this.now() - this.lastBeat > 4000) return { error: 'Доступ не разрешён или демонстрация завершена' };
-      this.selected = selected; this.active = true; this.changed(true); return { result: true };
+      const ttlSeconds = await this.consent();
+      if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 300 || epoch !== this.epoch || this.source() !== selected || this.now() - this.lastBeat > 4000) return { error: 'Доступ не разрешён или демонстрация завершена' };
+      this.selected = selected; this.active = true; this.changed(true); return { result: true, ttlSeconds };
     } catch { return { error: 'Не удалось разрешить управление' }; }
     finally { this.pending = false; }
   }
   heartbeat(sharing) { if (sharing) this.lastBeat = this.now(); else this.stop(); }
   tick() { if (this.active && this.now() - this.lastBeat > 4000) this.stop(); }
   stop() {
+    this.cancelConsent?.();
     this.epoch++; this.active = false; this.selected = null;
     for (const key of this.keys) { try { this.robot.keyToggle(key, 'up'); } catch {} }
     for (const button of this.buttons) { try { this.robot.mouseToggle('up', button); } catch {} }
@@ -38,9 +40,9 @@ class RemoteInput {
   }
   event(data) {
     this.tick();
-    if (!this.active || this.source() !== this.selected || !validEvent(data)) return;
+    if (!this.active || this.source() !== this.selected || !validEvent(data)) return false;
     const now = this.now(); if (now - this.rateStart >= 1000) { this.rateStart = now; this.rateCount = 0; }
-    if (++this.rateCount > 300) { this.stop(); return; }
+    if (++this.rateCount > 300) { this.stop(); return false; }
     try {
       const robot = this.robot;
       if (data.type === 'mousemove') {
@@ -60,7 +62,8 @@ class RemoteInput {
         robot.keyToggle(key, data.type === 'keydown' ? 'down' : 'up', modifiers);
         if (data.type === 'keyup') { this.keys.delete(key); for (const modifier of modifiers) { robot.keyToggle(modifier, 'up'); this.keys.delete(modifier); } }
       }
-    } catch { this.stop(); }
+      return true;
+    } catch { this.stop(); return false; }
   }
 }
 module.exports = { RemoteInput, validEvent };

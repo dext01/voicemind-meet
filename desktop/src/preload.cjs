@@ -11,7 +11,6 @@ contextBridge.exposeInMainWorld('voiceMind', Object.freeze({
     ipcRenderer.on('vm:lesson-ended', listener);
     return () => ipcRenderer.removeListener('vm:lesson-ended', listener);
   },
-  addServer: url => ipcRenderer.invoke('vm:add-server', url),
   connectionSettings: () => ipcRenderer.invoke('vm:connection-settings'),
   callState: () => ipcRenderer.invoke('vm:call-state'),
   focusCall: () => ipcRenderer.invoke('vm:focus-call'),

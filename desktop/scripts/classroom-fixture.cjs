@@ -13,9 +13,6 @@ module.exports = async function exerciseClassroom({ applications, calls, windows
     globalThis.vmInput = [];
     const source = { id:'screen:123:0', bounds:{x:0,y:0,width:640,height:480} };
     systemPreferences.isTrustedAccessibilityClient = () => true;
-    dialog.showMessageBox = async () => {
-      globalThis.vmDialogAt = Date.now(); return {response:1};
-    };
     const revoke = LessonControl.prototype.revoke;
     LessonControl.prototype.revoke = function() {
       const active = Boolean(this.grant); revoke.call(this);
@@ -39,7 +36,13 @@ module.exports = async function exerciseClassroom({ applications, calls, windows
   const request = student.locator('#vm-lesson-panel button');
   await request.waitFor({state:'visible',timeout:30000});
   await request.evaluate(b=>b.addEventListener('click',()=>{window.vmClickAt=Date.now();},{capture:true,once:true}));
+  const nextConsent = applications[0].waitForEvent('window', {timeout:12000});
   await request.click();
+  const consent = await nextConsent; await consent.waitForURL('**/consent.html');
+  assert.ok(consent);
+  await applications[0].evaluate(() => { globalThis.vmDialogAt = Date.now(); });
+  await consent.locator('#ttl').fill('180');
+  await consent.locator('#allow').click();
   await student.waitForFunction(() => document.querySelector('#vm-lesson-panel button')?.textContent === 'Завершить управление',undefined,{timeout:12000});
   const overlay = student.locator('[tabindex="0"]').filter({has:student.locator(':scope > video')}).last();
   await overlay.locator('video').evaluate(v => v.play());
@@ -72,7 +75,10 @@ module.exports = async function exerciseClassroom({ applications, calls, windows
   assert.ok(revokeMs >= 0 && revokeMs <= limit, 'revoke latency ' + revokeMs);
   // Stop only teacher-to-student control advertisements; audio and video continue.
   // The student must leave input mode without receiving a revoke message.
+  const nextConsentAgain = applications[0].waitForEvent('window', {timeout:12000});
   await request.click();
+  const consentAgain = await nextConsentAgain; await consentAgain.waitForURL('**/consent.html');
+  await consentAgain.locator('#allow').click();
   await student.getByRole('button',{name:'Завершить управление'}).waitFor();
   await teacher.evaluate(() => {
     const room = window.APP.conference._room;

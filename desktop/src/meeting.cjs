@@ -53,7 +53,32 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
   window.on('page-title-updated', event => event.preventDefault());
   ses.on('will-download', event => event.preventDefault());
   let mediaAllowed = false, mediaPending = false, picker, selected, closing = false;
-  let robot, accessWindow, accessURL, currentFrame, peerName = '', joined = false;
+  let robot, accessWindow, accessURL, currentFrame, peerName = '', joined = false, cancelConsent;
+  const consentURL = APP_ORIGIN + '/consent.html';
+  function askConsent() {
+    return new Promise(resolve => {
+      const prompt = new BrowserWindow({ parent: window, modal: true, width: 520, height: 400, resizable: false, show: false,
+        webPreferences: { session: ses, sandbox: true, contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'consent-preload.cjs') } });
+      let settled = false;
+      const finish = value => {
+        if (settled) return; settled = true; clearTimeout(deadline);
+        ipcMain.removeHandler('vm:consent-details'); ipcMain.removeListener('vm:consent-decision', decision);
+        cancelConsent = null; if (!prompt.isDestroyed()) prompt.destroy(); resolve(value);
+      };
+      const decision = (event, value) => {
+        if (!isSender(event, prompt, consentURL)) return;
+        if (value === null || (Number.isInteger(value) && value >= 1 && value <= require('../config/mvp.json').max_grant_ttl_seconds)) finish(value);
+      };
+      const deadline = setTimeout(() => finish(null), 30000);
+      cancelConsent = () => finish(null);
+      ipcMain.handle('vm:consent-details', event => isSender(event, prompt, consentURL) ? `Участник «${peerName || 'Ученик'}». Сервер ${origin}. Отзыв — ${shortcut} или кнопка «Отозвать доступ».` : '');
+      ipcMain.on('vm:consent-decision', decision);
+      prompt.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      prompt.webContents.on('will-navigate', event => event.preventDefault());
+      prompt.once('closed', () => finish(null));
+      prompt.loadURL(consentURL).then(() => { if (!prompt.isDestroyed()) prompt.show(); }).catch(() => finish(null));
+    });
+  }
   // Loading the native module does not grant Accessibility or generate input.
   try { robot = require('@jitsi/robotjs'); } catch { robot = null; }
   const remote = new RemoteInput({
@@ -67,15 +92,12 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
         return false;
       }
       if (!shortcutRegistered) return false;
-      const { response } = await dialog.showMessageBox(window, { type: 'warning', title: 'Управление компьютером',
-        message: 'Разрешить управление на 5 минут?',
-        detail: `Участник «${peerName || 'Ученик'}» получит доступ к мыши и клавиатуре компьютера, включая OneNote и другие приложения. Сервер ${origin} участвует в доставке команд. Разрешайте только доверенному участнику. Отзыв — ${shortcut} или кнопка «Отозвать управление».`,
-        buttons: ['Не разрешать', 'Разрешить на 5 минут'], defaultId: 0, cancelId: 0 });
-      return response === 1 && !closing;
+      return askConsent();
     }
   });
+  remote.cancelConsent = () => cancelConsent?.();
   const control = new LessonControl({
-    remote, source: () => selected,
+    remote, source: () => selected, allowControl: isOrganizer,
     send: (peer, msg) => {
       if (!closing && currentFrame && !currentFrame.detached && peer) currentFrame.executeJavaScript(
         'window.vmLesson?.send(' + JSON.stringify(peer) + ',' + JSON.stringify(msg) + ')'
@@ -102,7 +124,7 @@ async function createMeeting({ room, hosts, secureWindow, returnHome, testMode, 
   ipcMain.on('vm:access-stop', stopAccess);
   const localId = randomUUID(), maxParticipants = require('../config/mvp.json').max_participants;
   let reading = false, nextReadAt = 0, lastRoster = '', remoteId, previousPeer;
-  const poll = 'window.vmLesson ? window.vmLesson.poll(' + JSON.stringify(control.sessionId) + ") : (window.APP?.conference?._room?.isJoined() ? 'attach' : null)";
+  const poll = 'window.vmLesson ? window.vmLesson.poll(' + JSON.stringify(control.sessionId) + "," + JSON.stringify(isOrganizer) + ") : (window.APP?.conference?._room?.isJoined() ? 'attach' : null)";
   const timer = setInterval(async () => {
     control.tick();
     if (reading || closing || wc.isDestroyed() || performance.now() < nextReadAt) return;
